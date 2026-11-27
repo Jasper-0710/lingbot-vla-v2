@@ -8,15 +8,22 @@ ENV_NAME="lingbotvla"
 RECREATE=0
 RESUME=0
 FLASH_ATTN_WHEEL="${FLASH_ATTN_WHEEL:-}"
+LEROBOT_WHEEL="${LEROBOT_WHEEL:-}"
+UTILS3D_ARCHIVE="${UTILS3D_ARCHIVE:-}"
 
 usage() {
   cat <<'USAGE'
-Usage: bash tools/create_train_env.sh [--env-name NAME] [--recreate] [--resume] [--flash-attn-wheel PATH]
+Usage: bash tools/create_train_env.sh [--env-name NAME] [--recreate] [--resume]
+       [--flash-attn-wheel PATH] [--lerobot-wheel PATH] [--utils3d-archive PATH]
 
 Creates a clean Python 3.12 conda environment for lingbotvla training.
 Depth dependencies and local depth packages are always installed.
 If --flash-attn-wheel or FLASH_ATTN_WHEEL is provided, flash-attn is installed
 from that wheel. Otherwise flash-attn==2.8.3 is installed from pip.
+Use --lerobot-wheel or LEROBOT_WHEEL to install from a local LeRobot 0.4.2
+wheel instead of the GitHub source archive.
+Use --utils3d-archive or UTILS3D_ARCHIVE to install MoGe's pinned utils3d
+source locally and skip dependencies only used by standalone MoGe tools.
 Use --resume to continue installing into an existing environment.
 USAGE
 }
@@ -39,6 +46,14 @@ while [[ $# -gt 0 ]]; do
       FLASH_ATTN_WHEEL="${2:?--flash-attn-wheel requires a value}"
       shift 2
       ;;
+    --lerobot-wheel)
+      LEROBOT_WHEEL="${2:?--lerobot-wheel requires a value}"
+      shift 2
+      ;;
+    --utils3d-archive)
+      UTILS3D_ARCHIVE="${2:?--utils3d-archive requires a value}"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -50,6 +65,19 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ -n "${FLASH_ATTN_WHEEL}" && ! -f "${FLASH_ATTN_WHEEL}" ]]; then
+  echo "flash-attn wheel not found: ${FLASH_ATTN_WHEEL}" >&2
+  exit 1
+fi
+if [[ -n "${LEROBOT_WHEEL}" && ! -f "${LEROBOT_WHEEL}" ]]; then
+  echo "LeRobot wheel not found: ${LEROBOT_WHEEL}" >&2
+  exit 1
+fi
+if [[ -n "${UTILS3D_ARCHIVE}" && ! -f "${UTILS3D_ARCHIVE}" ]]; then
+  echo "utils3d archive not found: ${UTILS3D_ARCHIVE}" >&2
+  exit 1
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -115,10 +143,6 @@ python -m pip install numpydantic==1.9.0 --no-deps
 assert_torch_stack
 
 if [[ -n "${FLASH_ATTN_WHEEL}" ]]; then
-  if [[ ! -f "${FLASH_ATTN_WHEEL}" ]]; then
-    echo "flash-attn wheel not found: ${FLASH_ATTN_WHEEL}" >&2
-    exit 1
-  fi
   python -m pip install --no-deps "${FLASH_ATTN_WHEEL}"
 else
   python -m pip install --no-build-isolation flash-attn==2.8.3
@@ -129,8 +153,12 @@ import flash_attn
 print("flash_attn", getattr(flash_attn, "__version__", "unknown"))
 PY
 
-python -m pip install --no-deps \
-  "lerobot @ https://github.com/huggingface/lerobot/archive/refs/tags/v0.4.2.tar.gz"
+if [[ -n "${LEROBOT_WHEEL}" ]]; then
+  python -m pip install --no-deps "${LEROBOT_WHEEL}"
+else
+  python -m pip install --no-deps \
+    "lerobot @ https://github.com/huggingface/lerobot/archive/refs/tags/v0.4.2.tar.gz"
+fi
 assert_torch_stack
 
 python -m pip install -e "${REPO_ROOT}" --no-deps
@@ -143,22 +171,15 @@ assert_torch_stack
 python -m pip install -r "${REPO_ROOT}/requirements.txt"
 python -m pip install numpydantic==1.9.0 --no-deps
 assert_torch_stack
-# Follow the open-source lingbot-vla layout, but do not let local depth
-# packages resolve their own broad dependencies. MoGe's pyproject allows
-# unpinned huggingface_hub/numpy/opencv/gradio, which breaks the training pins.
-# Its optional train/test dataloader imports `pipeline`, but LingBot training
-# only needs the MoGe model code, so skip that PyPI-only dependency here.
-python - <<PY
-import site
-from pathlib import Path
-
-site_packages = Path(site.getsitepackages()[0])
-pth = site_packages / "stablevla_local_depth.pth"
-pth.write_text("${REPO_ROOT}/lingbotvla/models/vla/vision_models/morgbd_clean/3rd/utils3d\n")
-print("wrote", pth)
-PY
 python -m pip install -e "${REPO_ROOT}/lingbotvla/models/vla/vision_models/lingbot-depth" --no-deps
-python -m pip install -e "${REPO_ROOT}/lingbotvla/models/vla/vision_models/MoGe"
+if [[ -n "${UTILS3D_ARCHIVE}" ]]; then
+  # The depth requirements already cover utils3d's runtime dependencies.
+  # LingBot uses MoGe's model code, not its standalone demos/dataloaders.
+  python -m pip install --no-deps --no-build-isolation "${UTILS3D_ARCHIVE}"
+  python -m pip install --no-deps -e "${REPO_ROOT}/lingbotvla/models/vla/vision_models/MoGe"
+else
+  python -m pip install -e "${REPO_ROOT}/lingbotvla/models/vla/vision_models/MoGe"
+fi
 assert_torch_stack
 
 python - <<'PY'
@@ -166,9 +187,9 @@ import cv2
 import accelerate
 import mlflow
 import trimesh
-import moge
-import mdm
 import utils3d
+from mdm.model.v2 import MDMModel
+from moge.model.v2 import MoGeModel
 
 print("depth imports ok")
 PY

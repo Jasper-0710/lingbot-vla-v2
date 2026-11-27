@@ -52,6 +52,18 @@ bash tools/create_train_env.sh \
   --flash-attn-wheel /path/to/flash_attn-2.8.3+cu12torch2.8cxx11abiTRUE-cp312-cp312-linux_x86_64.whl
 ```
 
+If the server can reach a Python package index but cannot reach GitHub, transfer
+the matching FlashAttention wheel, the official `lerobot-0.4.2-py3-none-any.whl`
+from PyPI, and the `utils3d` source archive from MoGe's pinned revision
+`3fab839f0be9931dac7c8488eb0e1600c236e183`. Then continue the partial install:
+
+```bash
+bash tools/create_train_env.sh --env-name lingbotvla --resume \
+  --flash-attn-wheel /path/to/flash_attn-2.8.3+cu12torch2.8cxx11abiTRUE-cp312-cp312-linux_x86_64.whl \
+  --lerobot-wheel /path/to/lerobot-0.4.2-py3-none-any.whl \
+  --utils3d-archive /path/to/utils3d-3fab839f0be9931dac7c8488eb0e1600c236e183.tar.gz
+```
+
 You can also choose the environment name or force a rebuild:
 
 ```bash
