@@ -18,21 +18,20 @@ import inspect
 from pathlib import Path
 
 import torch
+from datasets import Dataset as HFDataset
 from torch.utils.data import Dataset
 from torchvision.transforms.v2 import Resize
 
 try:
     from lerobot.datasets.lerobot_dataset import LeRobotDataset as BaseLeRobotDataset
     from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
-    from lerobot.datasets.utils import hf_transform_to_torch
+    from lerobot.datasets.utils import get_hf_features_from_features, hf_transform_to_torch
     LEROBOT_DATASET_API = "v3"
 except ImportError:
     from lerobot.common.datasets.lerobot_dataset import LeRobotDataset as BaseLeRobotDataset
     from lerobot.common.datasets.lerobot_dataset import LeRobotDatasetMetadata
     from lerobot.common.datasets.utils import hf_transform_to_torch
     LEROBOT_DATASET_API = "v2"
-
-from datasets import load_dataset as _hf_load_dataset
 
 from ...utils import logging
 from .utils import FeatureTransform
@@ -75,8 +74,27 @@ class LeRobotDataset(BaseLeRobotDataset):
         load_image: bool = True,
         **kwargs,
     ):
-        super().__init__(repo_id, **kwargs)
         self.load_image = load_image
+        super().__init__(repo_id, **kwargs)
+
+    def load_hf_dataset(self):
+        if LEROBOT_DATASET_API != "v3" or self.load_image or self.episodes is not None:
+            return super().load_hf_dataset()
+
+        # Norm computation only needs tabular columns. Exclude embedded JPEGs
+        # at the Parquet reader, before writing an Arrow cache or decoding rows.
+        paths = sorted((self.root / "data").glob("*/*.parquet"))
+        if not paths:
+            raise FileNotFoundError(f"No Parquet shards under {self.root / 'data'}")
+        features = get_hf_features_from_features({
+            key: feature for key, feature in self.meta.features.items()
+            if feature["dtype"] not in ("image", "video")
+        })
+        dataset = HFDataset.from_parquet(
+            [str(path) for path in paths], columns=list(features), features=features,
+        )
+        dataset.set_transform(hf_transform_to_torch)
+        return dataset
 
     def _query_hf_dataset(self, query_indices: dict[str, list[int]]) -> dict:
         """
