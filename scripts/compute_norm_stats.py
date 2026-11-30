@@ -1,31 +1,23 @@
 import json
-import numpy as np
 import os
-import sys
 import random
-from pathlib import Path
-from datetime import datetime, timedelta
-from tqdm import trange, tqdm
+import sys
 from dataclasses import asdict, dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
+from datetime import timedelta
+from pathlib import Path
 
-import torch.multiprocessing as mp
+import numpy as np
 import torch
 import torch.distributed as dist
-
-from lingbotvla.data import build_vla_dataset
-from lingbotvla.utils.normalize import (
-    RunningStats,
-    RunningStatsState,
-)
-from lingbotvla.models import build_processor
-from lingbotvla.utils import helper
-from lingbotvla.utils.arguments import parse_args
-from lingbotvla.utils.dist_utils import all_reduce
-import lingbotvla.utils.normalize as normalize
+import torch.multiprocessing as mp
+from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from tasks.vla.train_lingbotvla import MyTrainingArguments, MyDataArguments
+
+from lingbotvla.data import build_vla_dataset
+from lingbotvla.utils import helper, normalize
+from lingbotvla.utils.arguments import parse_args
+from lingbotvla.utils.vla_arguments import MyDataArguments, MyTrainingArguments
 
 logger = helper.create_logger(__name__)
 
@@ -254,10 +246,10 @@ if __name__ == "__main__":
                 for shard in gathered:
                     if shard is None or shard.get(key) is None:
                         continue
-                    objs.append(RunningStats.from_state(RunningStatsState(**shard[key])))
+                    objs.append(normalize.RunningStats.from_state(normalize.RunningStatsState(**shard[key])))
                 if not objs:
                     raise RuntimeError(f"No rank produced any data for key={key!r}")
-                merged[key] = RunningStats.merge(objs)
+                merged[key] = normalize.RunningStats.merge(objs)
             stats = merged
         dist.barrier()
 
