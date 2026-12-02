@@ -8,6 +8,14 @@ from .arguments import DataArguments, TrainingArguments
 
 @dataclass
 class MyTrainingArguments(TrainingArguments):
+    use_swanlab: bool = field(
+        default=False,
+        metadata={"help": "Record training scalars to a local SwanLab run (LingBot-VLA trainer)."},
+    )
+    swanlab_python: Optional[str] = field(
+        default=None,
+        metadata={"help": "Python executable in the separate SwanLab dashboard environment."},
+    )
     freeze_vit: bool = field(
         default=False,
         metadata={"help": "Whether or not to freeze the vit parameters."},

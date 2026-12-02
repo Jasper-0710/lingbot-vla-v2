@@ -35,6 +35,7 @@ from lingbotvla.optim import build_flex_shard_dist_muon_optimizer
 from lingbotvla.utils import helper
 from lingbotvla.utils.async_hf_checkpoint import AsyncHFCheckpointSaver
 from lingbotvla.utils.arguments import EvalArguments, ModelArguments, parse_args, save_args
+from lingbotvla.utils.swanlab_logger import start_swanlab
 from lingbotvla.utils.vla_arguments import MyDataArguments, MyTrainingArguments
 from lingbotvla.utils.dist_utils import all_reduce
 from lingbotvla.models.config_registry import get_config_registry
@@ -139,6 +140,12 @@ def main():
 
     if args.train.global_rank == 0:
         save_args(args, args.train.output_dir)
+    swanlab_logger = start_swanlab(
+        enabled=args.train.use_swanlab,
+        global_rank=args.train.global_rank,
+        output_dir=args.train.output_dir,
+        python_path=args.train.swanlab_python,
+    )
 
     Checkpointer = build_checkpointer(dist_backend=args.train.data_parallel_mode, ckpt_manager=args.train.ckpt_manager)
 
@@ -735,13 +742,23 @@ def main():
 
 
             if args.train.global_rank == 0:
-                writer.add_scalar("training/loss", total_loss, global_step)
-                writer.add_scalar("training/vla_loss", total_vla_loss, global_step)
-                writer.add_scalar("training/depth_loss", total_depth_loss, global_step)
-                writer.add_scalar("training/future_depth_loss", total_future_depth_loss, global_step)
-                writer.add_scalar("training/future_video_loss", total_future_video_loss, global_step)
-                writer.add_scalar("training/sequence_wise_loss", total_seq_wise_loss, global_step)
-                writer.add_scalar("training/router_z_loss", total_router_z_loss, global_step)
+                step_scalars = {
+                    "training/loss": total_loss,
+                    "training/vla_loss": total_vla_loss,
+                    "training/depth_loss": total_depth_loss,
+                    "training/future_depth_loss": total_future_depth_loss,
+                    "training/future_video_loss": total_future_video_loss,
+                    "training/sequence_wise_loss": total_seq_wise_loss,
+                    "training/router_z_loss": total_router_z_loss,
+                    "training/grad_norm": grad_norm,
+                    "training/lr": lr,
+                    "training/avg_lang_length": avg_lang_length,
+                    "training/max_norm_batch": ignore_batch_num,
+                    "steptime": delta_time,
+                }
+                if expert_lr is not None:
+                    step_scalars["training/expert_lr"] = expert_lr
+
                 # MoE monitoring metrics.
                 #   moe_summary/*            -> every step (cheap cross-layer health glance)
                 #   moe_<metric>/layerXX     -> every moe_monitor_interval steps (per-layer, downsampled)
@@ -754,7 +771,7 @@ def main():
                     "moe_zloss/layer",     # per-layer raw router z-loss -> downsampled
                 )
 
-                def _tb_scalar(value):
+                def _as_scalar(value):
                     if torch.is_tensor(value):
                         if value.numel() != 1:
                             return None
@@ -762,21 +779,14 @@ def main():
                     return value
 
                 for key, value in loss_log.items():
-                    # every step: cross-layer summaries + seq-wise average + legacy V1 keys
-                    if (key.startswith("moe_summary/")
-                            or key in ("moe_seqwise/avg", "moe_zloss/avg_raw", "moe_zloss/weighted")
-                            or key.startswith("token_moe/")):
-                        scalar = _tb_scalar(value)
+                    if (
+                        key.startswith(("moe_summary/", "token_moe/", "align/"))
+                        or key in ("moe_seqwise/avg", "moe_zloss/avg_raw", "moe_zloss/weighted")
+                        or (log_moe_perlayer and key.startswith(moe_perlayer_prefixes))
+                    ):
+                        scalar = _as_scalar(value)
                         if scalar is not None:
-                            writer.add_scalar(key, scalar, global_step)
-                    elif key.startswith(moe_perlayer_prefixes) and log_moe_perlayer:
-                        scalar = _tb_scalar(value)
-                        if scalar is not None:
-                            writer.add_scalar(key, scalar, global_step)
-                    elif key.startswith("align/"):
-                        scalar = _tb_scalar(value)
-                        if scalar is not None:
-                            writer.add_scalar(key, scalar, global_step)
+                            step_scalars[key] = scalar
                 align_training_aliases = {
                     "align/current_video_loss": "training/current_video_loss",
                     "align/current_video_loss_weighted": "training/current_video_loss_weighted",
@@ -786,10 +796,8 @@ def main():
                     "align/video_loss_weighted": "training/video_loss_weighted",
                 }
                 for src_key, dst_key in align_training_aliases.items():
-                    if src_key in loss_log:
-                        scalar = _tb_scalar(loss_log[src_key])
-                        if scalar is not None:
-                            writer.add_scalar(dst_key, scalar, global_step)
+                    if src_key in step_scalars:
+                        step_scalars[dst_key] = step_scalars[src_key]
                 # MoE expert-selection monitoring (per layer, every moe_monitor_interval):
                 #   moe_expert_selection/      -> original add_histogram (Histograms tab; bins
                 #                                 expert IDs, edges look inflated -- kept as-is).
@@ -817,14 +825,7 @@ def main():
                             )
                             mean = total_counts.mean()
                             load_cv = (total_counts.std(unbiased=False) / (mean + 1e-9)).item()
-                            writer.add_scalar("moe_summary/load_cv", load_cv, global_step)
-                writer.add_scalar("training/grad_norm", grad_norm, global_step)
-                writer.add_scalar("training/lr", lr, global_step)
-                if expert_lr is not None:
-                    writer.add_scalar("training/expert_lr", expert_lr, global_step)
-                writer.add_scalar("training/avg_lang_length", avg_lang_length, global_step)
-                writer.add_scalar("training/max_norm_batch", ignore_batch_num, global_step)
-                writer.add_scalar("steptime", delta_time, global_step)
+                            step_scalars["moe_summary/load_cv"] = load_cv
                 # we only log the last mini batch if grad acc is activated
                 if dataset_names is not None and 'batch_mean_losses' in loss_log:
                     batch_mean_losses = loss_log['batch_mean_losses']  # shape (B,)
@@ -837,7 +838,12 @@ def main():
 
                     for name, values in group_losses.items():
                         mean_loss = sum(values) / len(values)
-                        writer.add_scalar(f"detailed_loss/{name}", mean_loss, global_step)
+                        step_scalars[f"detailed_loss/{name}"] = mean_loss
+
+                for tag, value in step_scalars.items():
+                    writer.add_scalar(tag, value, global_step)
+                if swanlab_logger is not None:
+                    swanlab_logger.log(step_scalars, step=global_step)
 
                 if args.train.enable_profiling and global_step <= args.train.profile_end_step:
                     profiler.step()
@@ -1002,6 +1008,8 @@ def main():
         )
     hf_saver.wait_all_across_ranks()
 
+    if swanlab_logger is not None:
+        swanlab_logger.finish()
     dist.barrier()
     dist.destroy_process_group()
 
