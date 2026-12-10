@@ -1,0 +1,240 @@
+# ALOHA 抓取／放置数据后处理
+
+推荐使用 `run_pipeline.py` 一键顺序执行三个阶段，共用 `aloha_pipeline.py`；三个编号脚本也可以单独运行。适配 `collection_data/<episode>/take-*/raw/` 的 **LeRobot v2.1 内嵌图像 Parquet** 数据；每个 take 对应一个 Parquet episode。原始数据不修改。默认输入/输出由本文件夹中的 `pipeline_config.json` 指定。
+
+## 运行
+
+需要 Python 3.10+、系统 `ffmpeg`（含 libx264）以及以下依赖：
+
+```bash
+python -m pip install -r requirements.txt
+python src/vla_data_process/run_pipeline.py
+```
+
+### 新增数据后的固定流程
+
+1. 将录制完成的数据放到 `src/vla_data_process/collection_data/<新的episode>/take-*/`，保持 `raw`、`episode.json` 等原有结构。
+2. 执行 `python src/vla_data_process/run_pipeline.py`。自动完成拆分 → pickup → release；已经完成且符合当前规则的结果跳过，新增或失败项继续处理。
+3. 查看 `processed_data/pipeline_report.json` 的逐阶段汇总和各阶段报告。`index.json` 汇总所有完成项的简短目标、坐标和文件路径，`overview.jpg` 展示前 10 条的首帧对照；每次一键运行都会更新。某条失败不会中断其他数据，全部结束后返回非零退出码；服务恢复后运行同一命令即可重试。
+
+常用参数和固定配置：
+
+```bash
+python src/vla_data_process/run_pipeline.py --episode PICKPLACE_026
+python src/vla_data_process/run_pipeline.py \
+  --input src/vla_data_process/collection_data \
+  --output src/vla_data_process/processed_data
+python src/vla_data_process/run_pipeline.py --refresh-targets   # 只精简已有目标及更新展示
+python src/vla_data_process/run_pipeline.py --overwrite         # 重建所有选中结果
+```
+
+服务地址、模型、采样、阈值、预览时长及过渡比例统一保存在 `pipeline_config.json`，可通过 `--config 文件路径` 选择配置。配置内相对路径以配置文件所在目录为基准。`VLM_API_KEY` 通过环境变量设置。输出目录有进程锁，防止两个一键任务同时写入。
+
+当前规则为简短 target 和持物过渡均分。旧版描述会自动升级。旧版拆分只有在审计切点、源帧数、规则版本、过渡比例、源 episode 路径、分段范围及 Parquet 行数均通过校验后才会补齐续跑标记；已有数据、视频和注释不会因此重建。校验不通过的阶段才会单独重建。默认按已完成的分段标记、pickup/release 注释和 VLM 请求缓存增量续跑：按 `Ctrl+C` 停止后，再运行同一命令即可跳过已完成项。正在处理的当前 episode 若尚未提交完成，会从该阶段重做；已缓存且请求内容未变的 VLM 回复会复用，不会从文件开头重新处理所有 episode。源 Parquet、信息元数据或分段参数变化时会使相应拆分缓存失效。`--overwrite` 强制重建选中结果。`--limit N` 是按排序选取前 N 条（含已完成项），需要处理全部新增数据时不加此参数。
+
+### 释放点显示模式
+
+`pipeline_config.json` 中通过 `release_point_mode` 配置，默认 `persistent`：
+
+| 配置值 | 头部主相机的 release 展示视频 |
+| --- | --- |
+| `persistent` | 首帧预览和整段每一帧都显示蓝色释放点 |
+| `first_frame` | 首帧预览及动作第 0 帧显示蓝点，后续帧不显示 |
+
+两种模式均保存 `first_frame_annotated.png`，开头预览时长仍由 `preview_seconds` 控制。也可以临时覆盖配置：
+
+```bash
+python src/vla_data_process/run_pipeline.py --release-point-mode persistent
+python src/vla_data_process/run_pipeline.py --release-point-mode first_frame
+# 单独更新 release 阶段
+python src/vla_data_process/3_annotate_release.py --release-point-mode persistent
+```
+
+修改模式后再次运行即可；已经完成标注的数据只重新生成展示及对应显示元数据，不重复调用 VLM、检测或分割。无需 `--overwrite`。当前模式记录在 `annotation.json` 的 `visualization.overlay_mode` 中。全程显示使用已保存的首帧像素坐标固定叠加，不进行逐帧跟踪或相机运动补偿，适用于当前固定头部相机。pickup 红框仍仅显示于首帧。
+
+### target 的固定规则
+
+使用足以唯一确定物体的最短英文短语，通常 2–8 个单词，最多 12 个。例如：
+
+| 场景 | target 示例 |
+| --- | --- |
+| 桌右侧的绿色长方形物体 | `green rectangular object on the right` |
+| 两根香蕉中抓左侧那根 | `left banana` |
+| 两根香蕉中抓右侧那根 | `right banana` |
+| 同类物体较多、仅左右仍不明确 | `second banana from the left` |
+
+只保留必要的类别、颜色／形状和一个简单方位；只有仍有歧义才加入序号或参照物，不罗列多个周边物体。形似香蕉的物体保留 `banana-shaped object` 等外观描述，不强行认作香蕉。每个简化后的描述会重新检测：必须只匹配一个目标，且与原目标框 IoU ≥0.5，才更新正式结果。原模型回复保留在 `audit`；JSON 的 target、任务文本和展示视频同步更新。
+
+默认连接实际部署的服务：
+
+| 用途 | 地址 | 模型 |
+| --- | --- | --- |
+| 流程分析和目标回溯 | `http://192.168.10.20:8001/v1` | `DeepSeek-V4.1-Flash-1017` |
+| 目标检测 | `http://192.168.10.42:8008/v1` | `lora-detect` |
+| SAM3 分割 | `http://192.168.10.42:8100` | 服务默认模型 |
+
+检测直接调用 `0_detect_and_seg_tools.py` 的 `DetectionHandler.detect()`，分割直接调用其 `segment()`，未修改原工具。脚本会将视频抽帧图片发送至这些服务。
+
+单条试跑：
+
+```bash
+python src/vla_data_process/1_split_episodes.py --episode PICKPLACE_021
+python src/vla_data_process/2_annotate_pickup.py --episode PICKPLACE_021
+python src/vla_data_process/3_annotate_release.py --episode PICKPLACE_021
+```
+
+自定义输出及服务：
+
+```bash
+python src/vla_data_process/1_split_episodes.py \
+  --input src/vla_data_process/collection_data --output src/vla_data_process/my_output \
+  --vlm-url http://192.168.10.20:8001/v1 --model DeepSeek-V4.1-Flash-1017
+python src/vla_data_process/2_annotate_pickup.py --input src/vla_data_process/my_output/pickup
+python src/vla_data_process/3_annotate_release.py --input src/vla_data_process/my_output/release
+```
+
+通用参数：`--episode` 按路径子串筛选；`--limit N` 限制数量；`--samples 20` 设置每轮抽帧数；`--min-confidence 0.75` 设置 VLM 自报置信度门槛；`--timeout 300` 设置服务超时；`--preview-seconds 1.5` 设置展示视频首帧停留时间；`--camera observation.images.cam_high` 指定主摄像头列。`--help` 查看全部参数。置信度是模型自报分数，不是标定过的准确率。
+
+已完成结果默认跳过。`--overwrite` 重新生成；同一请求仍复用 `audit` 下的 VLM 缓存。修改输入、相机或阈值后应加 `--overwrite`；需要重新请求相同模型输入时，删除对应 `audit/*identity.json` 或 `audit/split_*.json` 缓存。脚本 1 在指定 `--overwrite`、拆分规则升级或过渡比例变化时会重建对应 pickup/release 目录，之后需重新运行脚本 2、3；一键入口会自动完成这些步骤。不要对同一个输出目录同时执行多个写入命令。
+
+## 输出
+
+```text
+processed_data/
+  audit/<episode>/take-01/           # 完整流程抽帧拼图、模型回复、最终拆分边界
+  split_report.json
+  pickup/
+    pickup_report.json
+    <episode>/take-01/
+      raw/data/chunk-000/episode_000000.parquet
+      raw/meta/{info.json,tasks.jsonl,episodes.jsonl,episodes_stats.jsonl,...}
+      episode.json
+      provenance.json
+      split_complete.json
+      source_metadata/              # 原始注释和参考图，仅作来源记录
+      first_frame.png
+      main.mp4                      # 未标注的主摄像头视频，帧数与数据一致
+      audit/                        # 本阶段独立 VLM 分析和抽帧拼图
+      annotation.json               # 脚本 2 的正式结果
+      first_frame_annotated.png      # 红框抓取目标
+      visualization.mp4
+  release/
+    release_report.json
+    <episode>/take-01/
+      ...                           # 同上；脚本 3 的 annotation.json 保存释放点
+      settled_frame.png             # 释放、稳定且可见的选定结果帧
+      target_mask.png                # SAM3 单实例二值 mask，255 为目标
+      settled_mask_contact.png       # mask 和最终帧接触点检查图
+      first_frame_annotated.png      # 映射到首帧的蓝色释放点
+      visualization.mp4
+```
+
+每段都是**独立的单 episode LeRobot 数据集**，因此两段的 `episode_index`、`index`、`frame_index`、`task_index` 均从 0 开始。不能直接把两个独立数据集的 Parquet 文件拼接后当作已经合并的数据集。
+
+## 处理语义
+
+1. **拆分**：VLM 分别识别“完成抓稳并抬升”和“开始明确的放置运动”，再逐步细化到连续帧。粗分和细化均明确列出可选的绝对帧号；模型若返回未提供、非法或顺序错误的帧号，会携带错误反馈最多追加两次重选，不会直接取整或就近替换为未验证的切点。连续三次无效则报告该条失败。两者之间的持物停顿、晃动／微调是过渡段，默认按中点分给 pickup 和 release，让 pickup 尾部保留持稳过程。没有过渡段时直接衔接，不补帧、不重复动作。`pipeline_config.json` 中 `transition_ratio=0.5` 表示各分一半；如希望 pickup 保留更多过渡，可设为 `0.6`，或单独执行 `python src/vla_data_process/1_split_episodes.py --transition-ratio 0.6`。改变比例后会重新拆分并更新注释。设边界为 `s`，pickup 为 `[0,s)`，release 为 `[s,N)`，不重叠、不丢帧；两端事件、过渡区间及分给双方的帧数记录在 `audit/.../split.json`。如果切点处关节位移明显高于持稳阈值，会在其后 2 秒内检查是否存在至少 0.2 秒的持稳段；再用主摄像头及可用腕部相机确认物体仍离桌被夹持，确认后才在这段内均分。这样避免把桌边夹取停顿或快速抬升误作持物过渡。视觉确认失败会报告待复核。这里调整阶段边界，保留原始晃动和时序，不进行运动平滑。
+2. **元数据**：所有相机、深度、关节、动作和采集字段按同一行区间切分；动作和传感器值保持不变。重置局部帧号、时间戳、elapsed_time 和 segment_index；真实硬件时间戳保留。重建任务、长度、split、统计信息；脚本 2、3 完成后会同步任务文本、物体名称和注释文件引用。彩色图像按通道在 `[0,1]` 内统计；深度统计汇总为一个通道，单位与原始 uint16 一致，不沿用原始整段统计。首帧和原始区间记录在 `provenance.json`，旧抓放联合注释只放入 `source_metadata`，避免错误地当成新阶段注释。
+3. **pickup**：重新分析 pickup 视频，从最后实际抓起的物体追溯至第 0 帧。英文 `target` 只保留唯一定位所需的最少区别信息。检测器在未画框的第 0 帧上定位。若检测到零个或多个匹配对象，会报错，不任意选第一个。VLM 必须确认第 0 帧处于动作之前，且目标可见；检测后结合首尾帧及可用腕部视角再次检查，首帧框中的实例必须就是最终夹持并抬起的物体，拒绝一直留在桌上的干扰物。复核写入 `pickup_identity_verification`，缺少记录的旧结果自动重跑。
+4. **release**：重新分析 release 视频，选出物体已经松开并稳定的帧，英文 `target` 描述它在该帧中的位置。先检测 bbox，再调用 SAM3，选择与该 bbox 对应的连通域。检测后结合首帧、结果帧及可用腕部视角，确认该框确实是起初夹持、随后释放的同一物体，拒绝桌上未移动的相似干扰物。检测或身份不匹配时最多追加两轮关键帧复核；如果脚本 2 已生成同源 pickup 注释，始终使用已确认的物体身份作为约束，但仍从 release 图像重新判断最终位置。身份复核记录在 `release_identity_verification`；旧版结果缺少此记录时自动重跑 release。平躺物体取 mask 质心；直立瓶、罐等取底部轮廓中部的接触点，平躺瓶不会使用瓶身底部策略。
+5. **映射**：先通过分布在图像各处的 SIFT 匹配验证相机是否固定：至少 40 个内点、内点率 ≥65%、覆盖面积 ≥25%、中位重投影误差 ≤0.75px，并且拟合视图的网格最大位移 ≤2px。只有通过验证才使用恒等映射，保留测得变换和误差；不是未经检查地假设相机静止。否则再单独提供首帧和结果帧给 VLM 定位支撑桌面边界。在同一个支撑桌面范围内，用 SIFT 特征和 RANSAC 估计“释放后帧 → release 首帧”的单应矩阵；排除结果帧中目标 mask 及其周边，检查匹配数量、内点比例、重投影误差、目标附近支持范围及变换形状。桌面边界不包含结果点或配准失败时，最多再请求两轮边界复核；仍不达标则报错。匹配不足不会静默假设相机固定。输出为主摄像头二维像素坐标，**不是机器人基坐标或三维坐标**。单目 mask 的质心／底边是接触位置近似；离桌面有高度的表面存在视差，精确三维落点还需要相机标定和对应深度。
+6. **可视化**：先显示 1.5 秒带红框／蓝点的主摄像头首帧，再播放完整阶段（动作序列第 0 帧也带标注）。pickup 红框只显示于首帧；release 蓝点按 `release_point_mode` 选择首帧显示或全程固定显示。展示 MP4 比原数据多预览帧；训练 Parquet 与 `main.mp4` 没有添加帧。
+
+`annotation.json` 坐标采用原图分辨率（当前 640×480），左上角为原点，x 向右、y 向下。pickup 的 `bbox_xyxy` 是首帧框，`center_xy` 是框中心；release 的 `point_xy` 是**映射后的首帧桌面点**，`settled_contact_xy` 是结果帧上的原始估计点。归一化坐标按 x/width、y/height 计算。`target` 和 `object_name` 均用英文。
+
+低置信度、目标歧义、缺少合适首帧、检测或分割失败、配准不可靠都会写入批次报告；该条不产生新的完成注释，继续处理其他 episode，最后返回非零退出码。原始录制已经开始动作时，不能凭空恢复动作之前的首帧，需要回看原数据或重录。重建开始时会失效旧的完成标记；如果本次失败，下次运行会重试，不会把旧结果误认为本次已完成。
+
+## 验证
+
+```bash
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q tests
+```
+
+禁用宿主环境自动加载的 ROS pytest 插件，避免其 Python 版本／依赖干扰。测试覆盖切分数据守恒与索引重建、分段统计、柱状物体底部点、已知相机位移的坐标映射、不可配准时拒绝输出及展示视频帧数。
+
+## 脚本 4/5：导出带 RealSense RGB-D 的可训练数据
+
+推荐用独立选择器运行；交互终端中可直接输入要导出的 `processed_data` 路径，非交互环境则默认读取 `pipeline_config.json` 的 `output`：
+
+```bash
+python src/vla_data_process/5_export_training_dataset.py
+# 或明确指定输入与输出
+python src/vla_data_process/5_export_training_dataset.py \
+  --input src/vla_data_process/processed_data \
+  --output src/vla_data_process/training_data/pickup_release_rgbd_v1
+```
+
+底层导出脚本也可直接指定路径：
+
+```bash
+python src/vla_data_process/4_export_lingbot_dataset.py \
+  --input src/vla_data_process/processed_data \
+  --output src/vla_data_process/training_data/pickup_release_rgbd_v1
+```
+
+导出脚本离线运行，不连接服务器、不调用检测或 VLM；需先完成脚本 1～3。它会把 pickup/release episode 按原始录制分组划分到 train/val（seed=42，默认约 9:1；同一录制的两阶段不会跨集合）。小数据量不足以切验证集时，可用 `--val-ratio 0` 全量训练。
+
+训练数据结构沿用原导出格式和原有字段，并**新增一路 RealSense RGB 相机和一张对齐的原始深度图**：
+
+- 4 路 RGB：头部 `cam_high`、左右腕部、`cam_realsense_color`；新相机在训练配置中命名为 `camera_realsense`。
+- 深度字段：`observation.depth.cam_realsense_depth`，保持 `uint16` 的 PNG16 字节，不做 RGB 转换、不缩放、不量化；导出校验会检查数据可解码且尺寸与 RealSense 彩色图对齐。
+- `meta/realsense.json` 和逐 episode 的 `source_manifest.json` 保留采集设备信息及深度编码说明。
+- RealSense 帧号/时间戳等额外 recording 字段仍不导出；源数据保留不变。
+
+**注意：导出文件中包含实际 RealSense 深度，不等于当前 VLA 训练 DataLoader 已把这张深度图喂给模型。**生成的配置将 4 路 RGB 纳入相机输入；当前数据映射没有原生深度输入通道，深度先作为训练集中的同步监督/备用数据字段保存。若要模型直接消费 RealSense 深度，还需另行扩展 dataloader/model，而不能只靠导出 Parquet。
+
+**动作采用 2.40 的绝对值语义**：保留原始 14 维 action/state，关节和夹爪均不减 state、不差分、不归一化后写回。归一化统计只从 train 计算，默认动作 horizon 为 50，并计入 episode 末尾动作补齐。
+
+固定任务文本：
+
+- pickup：`Pick up the object in the red box.`
+- release：`Place the object held in the gripper at the blue marked point.`
+
+图像提示直接写入训练 Parquet 的头部相机图像，不把展示 MP4 开头的预览停帧加入训练，也不改变动作对齐。默认输出 `training_data/pickup_release_rgbd_v1`，不会覆盖此前 RGB-only 的 `pickup_release_split_v1`。
+
+### 首帧提示与训练采样
+
+2.40 加载器随机取当前帧，不会自动记住第 0 帧。默认 `--hint-layout reference_panel` 将“带标记的首帧参考图”放在头部图像左侧，“当前帧”放在右侧，每个训练样本都能看到任务提示。头部图像因此变为 1280×480（原图为 640×480 时），meta 中同步记录尺寸；RealSense RGB 仍保持原始分辨率。相机输入为四路 RGB。推理端也需要将开始执行时缓存的带标记首帧与当前帧按相同方式拼接。缩放后的小物体提示仍需通过实际训练评估。
+
+如果需要严格保留原生视角、只在抓取首帧画框：
+
+```bash
+python src/vla_data_process/5_export_training_dataset.py --hint-layout native --pickup-box-mode first_frame
+```
+
+该模式原图尺寸不变，但第 0 帧以后的 pickup 训练样本没有红框；需要训练/推理系统自行提供首帧记忆，才能持续知道用户选择了哪个目标。也支持 `--pickup-box-mode persistent`，它在每帧原始像素位置固定画框，不进行物体跟踪。
+
+release 默认 `--release-point-mode persistent`，当前画面每帧保留蓝点；可切换为 `first_frame`。参考图布局下，左侧首帧参考图始终保留标记，显示模式只控制右侧当前画面。导出参数独立于展示视频配置。
+
+### 输出与训练配置
+
+```text
+training_data/pickup_release_rgbd_v1/
+  train/                         # LeRobot v3，episode/index 从 0 重编
+    data/chunk-000/file-000.parquet
+    meta/info.json
+    meta/tasks.parquet           # 两个英文任务，索引 0、1
+    meta/episodes/chunk-000/file-000.parquet
+    meta/stats.json
+    meta/source_manifest.json
+  val/                           # 独立数据集，与 train 无同源采集交叉
+  assets/norm_stats/aloha_pickup_release_rgbd.json
+  configs/robot_configs/aloha_pickup_release_rgbd.yaml
+  configs/train.yaml              # 基于 2.40 当前训练配置生成
+  original_episode_ids.json
+  export_manifest.json
+  validation.json
+```
+
+每个 episode 对应一个 Parquet 文件；文件指针、全局索引、任务、统计均重建。模型仍采用 55 维预训练布局，使用 12 个臂关节和 2 个夹爪位置。归一化只统计 train，按实际 horizon（默认 50）包含末尾动作补齐，不能使用原翻枕头统计或相对动作统计。
+
+如果准备将生成目录复制到 2.40，可在导出时指定最终路径，使 YAML 内的数据及统计引用与部署位置一致：
+
+```bash
+python src/vla_data_process/4_export_lingbot_dataset.py \
+  --training-root /data1/wp_ws/lingbot-vla-v2/data/pickup_release_rgbd_v1
+```
+
+这仍只在本机生成；不会上传或启动训练。将整个输出目录复制到该路径后，在 2.40 的 LingBot 项目中使用其中的 `configs/train.yaml`，模型权重仍沿用该服务器已有的 `weights/` 配置。验证集目录用于独立评估，训练配置只指向 train。
+
+新增已标注数据后再次执行同一命令：输入和参数未变时校验后跳过；有变化时在临时目录完整构建并校验，再替换脚本自己生成的输出，上一版本保留为 `.previous`。不会覆盖无导出标记的普通目录。增加数据时 train/val 按全部采集重新分组，因此如需固定实验划分，请保留对应 `original_episode_ids.json` 和导出版本。`--overwrite` 强制重建；`--input`、`--output` 可指定其他路径。
