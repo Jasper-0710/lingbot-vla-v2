@@ -5,6 +5,9 @@
 /data/
 /outputs/
 
+# Background pipeline logs, PID files, and launcher lock.
+/logs/
+
 # ALOHA collection, processing results, and exported training datasets.
 /src/vla_data_process/collection_data/
 /src/vla_data_process/processed_data/
