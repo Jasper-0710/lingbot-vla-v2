@@ -10,7 +10,7 @@ from .arguments import DataArguments, TrainingArguments
 class MyTrainingArguments(TrainingArguments):
     use_swanlab: bool = field(
         default=False,
-        metadata={"help": "Record training scalars to a local SwanLab run (LingBot-VLA trainer)."},
+        metadata={"help": "Record scalars with SwanLab (local by default; SWANLAB_MODE=cloud to upload)."},
     )
     swanlab_python: Optional[str] = field(
         default=None,

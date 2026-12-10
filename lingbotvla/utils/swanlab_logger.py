@@ -1,4 +1,4 @@
-"""Write local SwanLab logs using a separate Python environment."""
+"""Write SwanLab metrics in a separate Python environment, locally by default."""
 
 import json
 import logging
@@ -94,11 +94,13 @@ def _write_run(output_dir: str):
         import swanlab
 
         run_dir = Path(output_dir).resolve()
+        mode = os.environ.get("SWANLAB_MODE", "local")
         run = swanlab.init(
             project="lingbot-vla-v2",
             experiment_name=run_dir.name,
             logdir=str(run_dir / "swanlab"),
-            mode="local",
+            mode=mode,
+            public=False,
             parallel="none",
             settings=swanlab.Settings(
                 metadata_collect=False,
@@ -106,6 +108,8 @@ def _write_run(output_dir: str):
                 log_proxy_type="none",
             ),
         )
+        if mode == "cloud":
+            print(f"SwanLab run: {run.public.cloud.experiment_url}", file=sys.stderr, flush=True)
         ready.write("1")
         ready.flush()
         for line in sys.stdin:
