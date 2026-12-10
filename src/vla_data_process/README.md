@@ -1,6 +1,6 @@
 # ALOHA 抓取／放置数据后处理
 
-推荐使用 `run_pipeline.py` 一键顺序执行三个阶段，共用 `aloha_pipeline.py`；三个编号脚本也可以单独运行。适配 `collection_data/<episode>/take-*/raw/` 的 **LeRobot v2.1 内嵌图像 Parquet** 数据；每个 take 对应一个 Parquet episode。原始数据不修改。默认输入/输出由本文件夹中的 `pipeline_config.json` 指定。
+推荐使用 `run_pipeline.py` 按 episode 串行执行三个阶段，共用 `aloha_pipeline.py`；三个编号脚本也可以单独运行。对每条原始数据依次执行 `split → pickup 识别/记录/可视化 → release 识别/记录/可视化`，因此一条数据完成后即可抽查对应的 `visualization.mp4`，不需要等待其他 episode。适配 `collection_data/<episode>/take-*/raw/` 的 **LeRobot v2.1 内嵌图像 Parquet** 数据；每个 take 对应一个 Parquet episode。原始数据不修改。默认输入/输出由本文件夹中的 `pipeline_config.json` 指定。
 
 ## 运行
 
@@ -14,7 +14,7 @@ python src/vla_data_process/run_pipeline.py
 ### 新增数据后的固定流程
 
 1. 将录制完成的数据放到 `src/vla_data_process/collection_data/<新的episode>/take-*/`，保持 `raw`、`episode.json` 等原有结构。
-2. 执行 `python src/vla_data_process/run_pipeline.py`。自动完成拆分 → pickup → release；已经完成且符合当前规则的结果跳过，新增或失败项继续处理。
+2. 执行 `python src/vla_data_process/run_pipeline.py`。脚本按 episode 自动完成拆分 → pickup → release；每条数据的 release 可视化在该条识别、记录完成后立即生成。已经完成且符合当前规则的结果跳过，新增或失败项继续处理。
 3. 查看 `processed_data/pipeline_report.json` 的逐阶段汇总和各阶段报告。`index.json` 汇总所有完成项的简短目标、坐标和文件路径，`overview.jpg` 展示前 10 条的首帧对照；每次一键运行都会更新。某条失败不会中断其他数据，全部结束后返回非零退出码；服务恢复后运行同一命令即可重试。
 
 常用参数和固定配置：
@@ -30,7 +30,7 @@ python src/vla_data_process/run_pipeline.py --overwrite         # 重建所有�
 
 服务地址、模型、采样、阈值、预览时长及过渡比例统一保存在 `pipeline_config.json`，可通过 `--config 文件路径` 选择配置。配置内相对路径以配置文件所在目录为基准。`VLM_API_KEY` 通过环境变量设置。输出目录有进程锁，防止两个一键任务同时写入。
 
-当前规则为简短 target 和持物过渡均分。旧版描述会自动升级。旧版拆分只有在审计切点、源帧数、规则版本、过渡比例、源 episode 路径、分段范围及 Parquet 行数均通过校验后才会补齐续跑标记；已有数据、视频和注释不会因此重建。校验不通过的阶段才会单独重建。默认按已完成的分段标记、pickup/release 注释和 VLM 请求缓存增量续跑：按 `Ctrl+C` 停止后，再运行同一命令即可跳过已完成项。正在处理的当前 episode 若尚未提交完成，会从该阶段重做；已缓存且请求内容未变的 VLM 回复会复用，不会从文件开头重新处理所有 episode。源 Parquet、信息元数据或分段参数变化时会使相应拆分缓存失效。`--overwrite` 强制重建选中结果。`--limit N` 是按排序选取前 N 条（含已完成项），需要处理全部新增数据时不加此参数。
+当前规则为简短 target 和持物过渡均分。旧版描述会自动升级。旧版拆分只有在审计切点、源帧数、规则版本、过渡比例、源 episode 路径、分段范围及 Parquet 行数均通过校验后才会补齐续跑标记；已有数据、视频和注释不会因此重建。校验不通过的阶段才会单独重建。默认按 episode 串行执行，并按已完成的分段标记、pickup/release 注释和 VLM 请求缓存增量续跑：日志会打印 episode/阶段进度、耗时、成功/跳过/失败状态及 VLM 缓存命中；按 `Ctrl+C` 停止后，再运行同一命令即可跳过已完成项。正在处理的当前 episode 若尚未提交完成，会从该阶段重做；已缓存且请求内容未变的 VLM 回复会复用，不会从文件开头重新处理所有 episode。`processed_data/pipeline_progress.json` 会记录当前 episode、阶段、上次完成阶段及中断状态，供检查续跑位置。源 Parquet、信息元数据或分段参数变化时会使相应拆分缓存失效。`--overwrite` 强制重建选中结果。`--limit N` 是按排序选取前 N 条（含已完成项），需要处理全部新增数据时不加此参数。
 
 ### 释放点显示模式
 

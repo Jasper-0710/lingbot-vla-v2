@@ -123,9 +123,11 @@ class VLM:
         if cached.exists():
             old = read_json(cached)
             if old.get('request_sha256') == digest:
+                LOG.info('VLM cache hit: %s', name)
                 return old['result']
+            LOG.info('VLM cache miss (request changed): %s', name)
         thumb.save(audit / f'{name}.jpg')
-        LOG.info('VLM %s: %d frames', name, len(indices))
+        LOG.info('VLM request %s: %d frames', name, len(indices))
         response = requests.post(self.args.vlm_url.rstrip('/') + '/chat/completions',
                                  headers={'Authorization': f'Bearer {self.args.api_key}'},
                                  json=payload, timeout=(10, self.args.timeout))
@@ -492,6 +494,7 @@ def save_phase(ep, dest, phase, start, end, split_record, args):
         if dest.exists():
             shutil.rmtree(dest)
         temp.replace(dest)
+        LOG.info('Split output ready: %s (%s, %d frames)', dest, phase, len(table))
     except BaseException:
         shutil.rmtree(temp, ignore_errors=True)
         raise
@@ -650,6 +653,7 @@ def finalize_annotation(ep, value, overlay, args):
     overlay(ep.image(0).convert('RGB')).save(ep.root/'first_frame_annotated.png')
     render_video(ep, ep.root/'visualization.mp4', overlay=overlay, preview_seconds=args.preview_seconds,
                  overlay_all_frames=point_mode == 'persistent')
+    LOG.info('Visualization ready: %s', ep.root/'visualization.mp4')
     instruction = (f"Pick up {value['target']}." if value['phase']=='pickup'
                    else f"Place the held {value['object_name']} at the marked point.")
     write_jsonl(ep.root/'raw/meta/tasks.jsonl', [{'task_index':0,'task':instruction}])
@@ -661,6 +665,7 @@ def finalize_annotation(ep, value, overlay, args):
     write_json(ep.root/'episode.json',metadata)
     # Completion annotation is committed last so resume never skips unfinished video work.
     write_json(ep.root/'annotation.json', value)
+    LOG.info('Annotation committed: %s', ep.root/'annotation.json')
 
 
 def visualization_needs_refresh(annotation, args):
