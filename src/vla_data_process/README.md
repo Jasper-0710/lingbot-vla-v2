@@ -152,6 +152,34 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q tests
 
 禁用宿主环境自动加载的 ROS pytest 插件，避免其 Python 版本／依赖干扰。测试覆盖切分数据守恒与索引重建、分段统计、柱状物体底部点、已知相机位移的坐标映射、不可配准时拒绝输出及展示视频帧数。
 
+## 脚本 6：简单复核与原位修正
+
+执行顺序是 **run_pipeline → 6 → 5**：
+
+```bash
+python src/vla_data_process/run_pipeline.py
+python src/vla_data_process/6_review_annotations.py
+python src/vla_data_process/5_export_training_dataset.py
+# 也可只检查一条，或指定其他处理结果目录
+python src/vla_data_process/6_review_annotations.py --episode PICKPLACE_021
+python src/vla_data_process/6_review_annotations.py --input /path/to/processed_data
+```
+
+脚本 6 只检查：pickup 首帧框和 release 落稳框是否对应实际抓放的物体，以及释放点是否正确。用原图和腕部视角确认物体，标记图只画边框和细十字、不填充物体颜色。释放点先核对落稳物体上的接触位置，再通过相机配准检查首帧目标坐标；首帧目标处尚无物体是正常情况。
+
+- **正确：**不重写该阶段的标注、图片、视频和任务元数据。
+- **错误：**在当前 `pickup/` 或 `release/` 目录直接重新生成该阶段的标注及视频；不改动 collection_data、分段或动作数据。每个错误阶段只重处理一次，再检查修正结果。修正失败会恢复原标注和展示文件，返回非零退出码。
+- **视频对比：**保存在 `processed_data/review_comparisons/<episode>/take-*/<phase>/<时间编号>/before.mp4`、`after.mp4`。同时保留前后 `annotation.json` 快照。若新候选仍未通过，`after.mp4` 仅供比较，正式目录恢复旧版本。
+- **错误清单：**`processed_data/review_errors.json` 只记录发现的问题和执行失败，不记录正确条目。`episode`/`phase` 标识数据，`errors` 说明哪里错，`corrected` 表示是否成功修正，`before_video`/`after_video` 为相对于 processed_data 的路径；失败时增加 `error`。后续运行保留之前的错误记录，首次全部正确则为 `[]`。
+
+服务及采样配置继续读取 `pipeline_config.json`，可用 `--config` 指定。没有状态指纹、全量复核通过门槛或导出拦截；旧版 `annotation_review_report.json` 和 `annotation_review_state.json` 不再参与流程。脚本 5 无需改命令，直接读取原目录中已修正的标注，并根据原有导出指纹自动重建训练集。脚本 6 若返回失败，应先查看错误清单；不要同时运行复核和导出。
+
+离线测试（仓库根目录）：
+
+```bash
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q src/vla_data_process/tests/test_simple_review.py
+```
+
 ## 脚本 4/5：导出带 RealSense RGB-D 的可训练数据
 
 推荐用独立选择器运行；交互终端中可直接输入要导出的 `processed_data` 路径，非交互环境则默认读取 `pipeline_config.json` 的 `output`：

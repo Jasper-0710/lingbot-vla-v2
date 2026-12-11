@@ -120,7 +120,7 @@ class VLM:
                    'chat_template_kwargs': {'enable_thinking': False}}
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
         cached = audit / f'{name}.json'
-        if cached.exists():
+        if cached.exists() and not getattr(self.args, 'fresh_vlm', False):
             old = read_json(cached)
             if old.get('request_sha256') == digest:
                 LOG.info('VLM cache hit: %s', name)
@@ -684,7 +684,9 @@ def refresh_visualization(ep, annotation, args):
 
 def process_pickup(ep, args):
     wrist_cameras=[name for name in ep.table.column_names if name.startswith('observation.images.') and 'wrist' in name and name != ep.camera]
-    value = VLM(args).ask(ep, sample_indices(0,ep.n,args.samples), PICKUP_PROMPT, ep.root/'audit', 'pickup_identity')
+    feedback = getattr(args, 'review_feedback', '')
+    value = VLM(args).ask(ep, sample_indices(0,ep.n,args.samples), PICKUP_PROMPT + feedback,
+                          ep.root/'audit', 'pickup_identity', extra_cameras=wrist_cameras if feedback else None)
     first = ep.root/'first_frame.png'
     ep.image(0).save(first)
     for attempt in range(3):
@@ -714,7 +716,7 @@ def process_pickup(ep, args):
             history = read_json(ep.root/'provenance.json')['split']['history']
             hint = history[0].get('object_name','unknown')
             indices = sorted(set([0,ep.n//3,ep.n//2] + sample_indices(max(0,ep.n-round(ep.fps*1.5)),ep.n,6)))
-            prompt = PICKUP_PROMPT + (
+            prompt = PICKUP_PROMPT + feedback + (
                 f'\nThe initial analysis needs review: {exc}. '
                 f'The full-sequence analysis suggested the category {hint!r}; treat this only '
                 'as a hypothesis and verify it visually. These images emphasize the final held '
@@ -880,7 +882,9 @@ def process_release(ep,args):
                              +'. Track this SAME physical object. Infer its NEW location from this release sequence; '
                              'do not reuse its old location and do not select a similar object that stayed on the table. '
                              'Preserve shape-based category uncertainty: a banana-shaped object is not necessarily a banana.')
-    value = VLM(args).ask(ep,indices,RELEASE_PROMPT+pickup_evidence,ep.root/'audit','release_identity')
+    feedback = getattr(args, 'review_feedback', '')
+    value = VLM(args).ask(ep,indices,RELEASE_PROMPT+pickup_evidence+feedback,ep.root/'audit','release_identity',
+                          extra_cameras=wrist_cameras if feedback else None)
     confident(value,args.min_confidence)
     if value.get('first_frame_before_placement') is not True or value.get('object_released_and_settled') is not True:
         raise ValueError('Release episode lacks a confirmed pre-placement or settled reference')
@@ -918,7 +922,7 @@ def process_release(ep,args):
             # Ground the description again in a small set of clear reference images.
             # A detector mismatch is evidence against the wording, not permission to pick any box.
             indices = sorted(set([0,ep.n//2,idx,ep.n-1]))
-            retry_prompt = RELEASE_PROMPT + pickup_evidence + (
+            retry_prompt = RELEASE_PROMPT + pickup_evidence + feedback + (
                 f'\nVerification feedback: detection of {target!r} failed: {exc}. '
                 'Re-examine the held object in FRAME 0 and the actual final image. '
                 'Compare objects that changed position with objects that stayed still. '
