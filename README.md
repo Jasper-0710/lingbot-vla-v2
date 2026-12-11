@@ -178,7 +178,7 @@ Comparison of RoboTwin 2.0 success rates after post-training on clean and random
 
 The parameter settings in [robotwin_dist_muon.yaml](configs/vla/robotwin/robotwin_dist_muon.yaml) are provided as an example for a fair comparison with the Muon optimizer. You can adjust the optimizer settings and other parameters to suit your setup and pursue better performance.
 
-For real-world scenarios, see the native-depth training configuration [real_robot.yaml](configs/vla/real_robot/real_robot.yaml). For detailed explanations of batch size, gradient accumulation, checkpointing, depth/video distillation, MoE, and optimizer settings, see [Training_Config.md](configs/vla/Training_Config.md).
+For real-world scenarios, see the native-depth training configuration [real_robot.yaml](configs/vla/real_robot/real_robot.yaml). For a reusable end-to-end custom-data fine-tuning workflow, see the [LingBot-VLA v2 Fine-Tuning Guide](docs/lingbot_vla_finetuning_guide.md). For detailed explanations of batch size, gradient accumulation, checkpointing, depth/video distillation, MoE, and optimizer settings, see [Training_Config.md](configs/vla/Training_Config.md).
 
 ## Evaluation and Deployment
 

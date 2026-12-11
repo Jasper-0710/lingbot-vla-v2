@@ -1,6 +1,6 @@
 {
-  "input": "collection_data",
-  "output": "processed_data",
+  "input": "../collection_data",
+  "output": "../processed_data",
   "vlm_url": "http://192.168.10.20:8001/v1",
   "model": "DeepSeek-V4.1-Flash-1017",
   "camera": "observation.images.cam_high",

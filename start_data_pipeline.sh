@@ -19,7 +19,7 @@ if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
   bash start_data_pipeline.sh
   bash start_data_pipeline.sh --episode PICKPLACE_023
   bash start_data_pipeline.sh --input src/vla_data_process/collection_data
-  bash start_data_pipeline.sh --config src/vla_data_process/pipeline_config.json
+  bash start_data_pipeline.sh --config src/vla_data_process/configs/pipeline_config.json
 
 后台运行，断开终端后继续；按原配置续跑，不自动添加 --overwrite。
 每次启动写独立日志：logs/data_pipeline_时间戳_随机后缀.log

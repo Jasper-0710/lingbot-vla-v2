@@ -506,8 +506,29 @@ def detection_tools():
         spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('0_detect_and_seg_tools.py'))
         module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module
-        spec.loader.exec_module(module)
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            # exec_module does not remove the entry we inserted.  Otherwise a
+            # missing dependency (or interruption) poisons every later episode
+            # with a half-initialized module lacking DetectionHandler.
+            sys.modules.pop(name, None)
+            raise
     return sys.modules[name]
+
+
+def check_annotation_dependencies():
+    """Import detection/segmentation tools without contacting any service."""
+    try:
+        detection_tools()
+    except ImportError as exc:
+        raise RuntimeError(
+            f'检测/分割工具依赖加载失败：{exc}\n'
+            f'当前 Python：{sys.executable}\n'
+            '请在项目根目录、当前环境中执行：\n'
+            f'  "{sys.executable}" -m pip install -r src/vla_data_process/requirements.txt\n'
+            '安装后重新启动相同命令即可续跑；无需删除输出，也不要添加 --overwrite。'
+        ) from exc
 
 
 def detect_one(path, target, args):
@@ -1253,6 +1274,8 @@ def main(phase, argv=None):
         roots = roots[:args.limit]
     if not roots:
         raise SystemExit(f'No episodes found in {args.input}')
+    if phase != 'split':
+        check_annotation_dependencies()
     report = []
     for root in roots:
         LOG.info('%s %s',phase,root)

@@ -1,5 +1,5 @@
-# Real-robot 6B post-training, with a two-step run as the safe default.
-# Run from the repository root. The LeRobot train_path must be absolute.
+# Real-robot 6B fine-tuning on the training split. Run from the repository root.
+# On 4 GPUs: micro batch 2 x accumulation 2 x 4 = global batch 16.
 model:
   model_path: weights/lingbot-vla-v2-6b
   tokenizer_path: weights/Qwen3-VL-4B-Instruct
@@ -11,9 +11,9 @@ model:
 data:
   datasets_type: vla
   data_name: flip_pillow_aloha
-  train_path: /data1/wp_ws/lingbot-vla-v2/data/flip_150_v30_pillow
+  train_path: /data1/wp_ws/lingbot-vla-v2/data/flip_pillow_split_v1/train
   robot_config_root: configs/robot_configs
-  norm_stats_file: assets/norm_stats/flip_pillow_aloha.json
+  norm_stats_file: assets/norm_stats/flip_pillow_aloha_train_v1.json
   # Keep the pretrained 55D layout. The robot config fills 12 arm + 2 gripper slots.
   joints:
     - arm.position: 14
@@ -37,7 +37,7 @@ data:
   use_future_image: true
 
 train:
-  output_dir: outputs/flip_pillow_smoke
+  output_dir: outputs/flip_pillow_sft
   moe_monitor_interval: 1000
   enable_gradient_checkpointing: true
   precompute_grid_thw: true
@@ -76,14 +76,15 @@ train:
   optimizer: muon
   lr: 2.0e-5
   lr_decay_style: constant
-  micro_batch_size: 1
-  gradient_accumulation_steps: 1
-  max_steps: 2
+  micro_batch_size: 2
+  gradient_accumulation_steps: 2
+  max_steps: 10000
   ckpt_manager: dcp
   save_steps: 0
   save_epochs: 0
-  save_hf_weights: false  # The trainer still writes a final DCP at max_steps.
-  enable_fp32: true
+  save_hf_weights: true
+  enable_mixed_precision: true
+  enable_fp32: false  # BF16 FSDP2 compute and BF16 HF export; keep FP32 master weights/reduction.
   enable_resume: false
   # Match the alignment heads in the released checkpoint.
   align_params:

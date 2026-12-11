@@ -20,7 +20,7 @@ def load_exporter():
 
 
 def configured_input():
-    config_path = BASE/'pipeline_config.json'
+    config_path = BASE/'configs/pipeline_config.json'
     config = json.loads(config_path.read_text(encoding='utf-8'))
     path = Path(config.get('output','processed_data')).expanduser()
     return (path if path.is_absolute() else config_path.parent/path).resolve()

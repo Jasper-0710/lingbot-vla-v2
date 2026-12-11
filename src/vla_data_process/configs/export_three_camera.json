@@ -1,0 +1,13 @@
+{
+  "input": "../processed_data/pickup",
+  "output": "../training_data/pickup_rgb3_v1",
+  "phase": "pickup",
+  "instruction": "Pick up the object in the red box.",
+  "hint_layout": "reference_panel",
+  "box_frames": 1,
+  "release_point_mode": "persistent",
+  "val_ratio": 0.1,
+  "seed": 42,
+  "horizon": 50,
+  "training_root": null
+}

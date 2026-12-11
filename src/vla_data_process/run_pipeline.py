@@ -16,7 +16,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageOps
 
-from aloha_pipeline import main as run_stage, read_json, write_json, TARGET_STYLE_VERSION, SPLIT_POLICY_VERSION
+from aloha_pipeline import (
+    main as run_stage, read_json, write_json, TARGET_STYLE_VERSION,
+    SPLIT_POLICY_VERSION, check_annotation_dependencies,
+)
 
 SETTINGS = {
     'vlm_url', 'model', 'camera', 'samples', 'max_image_dim', 'min_confidence',
@@ -129,6 +132,10 @@ def run(config, *, episode=None, limit=None, overwrite=False, refresh_targets=Fa
     roots = source_episodes(source, episode=episode, limit=limit)
     if not roots:
         raise ValueError(f'No source episodes found in {source}')
+    # A missing annotation dependency affects the whole batch. Fail before any
+    # VLM request, splitting work, or changes to existing resume metadata.
+    check_annotation_dependencies()
+    logging.info('预检查通过：检测/分割工具依赖已就绪（未请求服务）。')
     output.mkdir(parents=True,exist_ok=True)
     with (output/'.pipeline.lock').open('a') as lock:
         try:
@@ -321,7 +328,7 @@ def run(config, *, episode=None, limit=None, overwrite=False, refresh_targets=Fa
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--config',type=Path,default=Path(__file__).with_name('pipeline_config.json'))
+    parser.add_argument('--config',type=Path,default=Path(__file__).resolve().parent/'configs/pipeline_config.json')
     parser.add_argument('--input',type=Path,help='原始 collection_data 目录；省略时读取配置文件')
     parser.add_argument('--output',type=Path,help='处理结果目录；省略时读取配置文件')
     parser.add_argument('--episode')
@@ -330,6 +337,7 @@ def main(argv=None):
     parser.add_argument('--refresh-targets',action='store_true',help='保留已有分段坐标，仅刷新描述及展示')
     parser.add_argument('--release-point-mode',choices=['first_frame','persistent'])
     args = parser.parse_args(argv)
+    args.config = args.config.expanduser().resolve()
     config = read_json(args.config)
     if args.release_point_mode is not None:
         config['release_point_mode'] = args.release_point_mode

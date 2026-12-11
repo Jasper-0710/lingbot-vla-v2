@@ -246,12 +246,13 @@ def run(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--config', type=Path, default=Path(__file__).with_name('pipeline_config.json'))
+    parser.add_argument('--config', type=Path, default=Path(__file__).resolve().parent/'configs/pipeline_config.json')
     parser.add_argument('--input', type=Path, help='processed_data 目录；默认读取配置 output')
     parser.add_argument('--episode', help='只复核编号包含该字符串的数据')
     cli = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     try:
+        cli.config = cli.config.expanduser().resolve()
         config = pipeline.read_json(cli.config)
         args = pipeline.parser('pickup').parse_args([])
         for name in SETTINGS & config.keys():

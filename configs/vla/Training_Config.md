@@ -2,6 +2,8 @@
 
 This document explains all configuration parameters used in LingBot-VLA 2.0 post-training (both **Real-World** and RoboTwin 2.0 simulation scenarios).
 
+Training YAMLs live in `configs/vla/`. The ALOHA dataset exporters use [real_robot/lingbot_2_40_train.yaml](real_robot/lingbot_2_40_train.yaml) as a template and write a dataset-specific `configs/train.yaml` into each export. To change the source episodes, instruction, or visual cues, edit the [data-processing configs](../../src/vla_data_process/configs/) instead.
+
 ## Real-World / Real Deploy Example
 
 The current real deploy template is `configs/vla/real_robot/real_robot.yaml`.
