@@ -243,6 +243,12 @@ python src/vla_data_process/7_export_three_camera_dataset.py
 python src/vla_data_process/7_export_three_camera_dataset.py --config /path/to/my_export.json
 ```
 
+脚本 7 默认**报告并跳过不合格的轨迹**。`--dry-run` 与正式导出使用相同预检，逐批读取 Parquet、解码三路相机帧，因此不是瞬时的文件计数；只想生成训练集时可以直接运行正式命令。终端逐条打印 `SKIP <阶段/轨迹/take>：原因`，最后汇总候选、通过和跳过数量。`--dry-run` 不写文件；正式导出把本次清单保存在 **`<output>/preflight_report.json`**，其中 `skipped` 是轨迹与原因列表，`splits` 是实际 train/val 数量。每个 split 的 `meta/source_manifest.json` 列出实际纳入的轨迹。
+
+- 检查 `split_complete.json`、`annotation.json`、`provenance.json`、`raw/meta/info.json` 和唯一的源 Parquet；核对标注来源、物体身份标记、首帧框/点坐标、帧数、关节与相机列、数值和逐帧图像。不会调用模型判断框得**对不对**；不要求存在 `visualization.mp4`、RealSense 或人工复核视频。
+- 重复的源录制不混入不同 split；同一导出只用 FPS、所选特征尺寸和 dtype 一致的最大一组（并列取路径排序最先的一组）。跳过项不参与划分、索引或归一化，也不改源数据。只有一条合格录制时只导出 train；一条都没有时打印原因并非零退出，保留已有导出。配置错误、输出写入或最终校验失败仍会报错，不当作坏样本跳过。
+- 修好缺标注的轨迹后重跑同一命令即可将它纳入。仅排除清单变化时会更新报告，不必重建相同的训练集。本策略只适用于脚本 7；脚本 4/5 仍严格要求配对的 RGB-D 数据。
+
 编辑 `src/vla_data_process/configs/export_three_camera.json`：
 
 | 字段 | 作用 |
@@ -253,11 +259,20 @@ python src/vla_data_process/7_export_three_camera_dataset.py --config /path/to/m
 | `box_frames` | **按原始帧数**计，正整数，默认 `1`。当前头部画面仅在 `0 ≤ frame_index < box_frames` 时叠加首帧红框，超过轨迹长度就显示到轨迹末尾。50 Hz 时 `1` 帧为 0.02 秒，`25` 帧为 0.5 秒；框坐标固定，不跟踪移动物体。 |
 | `hint_layout` | 默认 `reference_panel`：左边全程是带框首帧，右边是当前画面，只有右边受 `box_frames` 限制。`native` 保留原始尺寸，第 N 帧起确实看不到框。两种方式都不增加预览帧；推理须用相同布局。 |
 | `release_point_mode` | 仅对 `release` 生效，当前画面的蓝点可选 `persistent` 或 `first_frame`；`box_frames` 不控制蓝点。 |
-| `val_ratio`、`seed`、`horizon` | 默认 `0.1`、`42`、`50`。按原始录制分组切分，验证集不参与训练归一化；只有一条录制时设 `val_ratio: 0`，不生成 `val/`。 |
+| `val_ratio`、`seed`、`horizon` | 默认 `0.1`、`42`、`50`。仅用预检合格的原始录制分组切分，验证集不参与训练归一化；只有一条合格录制或设置 `val_ratio: 0` 时不生成 `val/`。 |
 
 导出的是与翻枕头微调相同字段的 **LeRobot v3.0 单任务数据**：三路 RGB（`cam_high`、`cam_left_wrist`、`cam_right_wrist`）、原始 14 维绝对状态/动作及原记录的辅助数值字段。没有 RealSense 彩色、深度或设备时间戳。提示只写入头部相机图像，腕部图像字节不变。默认布局下头部为 1280×480（左右各 640×480），两个腕部仍为 640×480。
 
 输出包含 `train/`、可选的 `val/`、`original_episode_ids.json`、`validation.json`，以及配套的 `configs/train.yaml`、`configs/robot_configs/aloha_pickup_rgb3.yaml`、`assets/norm_stats/aloha_pickup_rgb3.json`（放置阶段为 `aloha_release_rgb3`）。训练时使用新生成的配置，不复用翻枕头的指令或统计文件。相同输入和配置重新运行会校验并复用结果；修改指令或显示帧数会重建，旧版本保存在同级 `.previous` 后缀目录。请勿把输出设到源数据目录中。
+
+### 抽看导出后的三路相机
+
+```bash
+python src/vla_data_process/8_preview_training_cameras.py \
+  --dataset src/vla_data_process/training_data/PP_task_pickup_rgb3_v1 --split train --episode 0
+```
+
+`--dataset` 指向脚本 7 的导出目录，不是 `processed_data/pickup`。脚本按该 split 的 `meta/source_manifest.json` 找到对应轨迹，直接从训练 Parquet 解码，不重新画框，不启动训练。`outputs/camera_previews/<数据集名>/train_000000/` 内有按原始帧率、导出分辨率保存的 `cam_high.mp4`、`cam_left_wrist.mp4`、`cam_right_wrist.mp4`，以及按默认训练读取尺寸（每路 256×256）并排缩放的 `three_cameras.mp4`，顺序为头部、左腕、右腕。预览是有损视频，不是模型归一化后的张量。已有预览不会被覆盖；可用 `--output` 指定新的目录。
 
 ## 脚本 4/5：导出带 RealSense RGB-D 的可训练数据
 

@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Export one annotated ALOHA phase as a three-camera, single-task LeRobot v3 dataset."""
 import argparse
+from contextlib import contextmanager
+import fcntl
 from importlib import import_module
 import json
 import logging
 from pathlib import Path
+
+from three_camera_preflight import plan_export
 
 exporter = import_module('4_export_lingbot_dataset')
 DEFAULT_CONFIG = Path(__file__).resolve().parent / 'configs/export_three_camera.json'
@@ -61,10 +65,9 @@ def read_config(path):
 
 
 def preview(args, profile):
-    """Metadata-only preview, without creating a lock, staging directory or output."""
+    """Use the real preflight without creating a lock, staging directory or output."""
     exporter.check_paths(args.input, args.output)
-    records = exporter.discover(args.input, profile)
-    splits = exporter.split_groups(records, args.val_ratio, args.seed)
+    _, splits, _ = plan_export(args, profile)
     for split, rows in splits.items():
         frames = sum(row['info']['total_frames'] for row in rows)
         print(f'{split}: {len(rows)} episodes | {frames} frames')
@@ -72,20 +75,39 @@ def preview(args, profile):
             print(f"  {row['relative']}  ({row['info']['total_frames']} frames)")
 
 
+@contextmanager
+def read_processed_data(source, phase):
+    """Cooperate with run_pipeline/review without creating anything on a read-only input."""
+    root = source.parent if source.name == phase else source
+    try:
+        lock = (root / '.pipeline.lock').open('rb')
+    except FileNotFoundError:
+        yield
+        return
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError(f'Source is being processed or reviewed: {root}; retry after it finishes') from exc
+        yield
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, default=DEFAULT_CONFIG, help='Export JSON (paths relative to this file)')
-    parser.add_argument('--dry-run', action='store_true', help='Preview selected episodes and split; write nothing')
+    parser.add_argument('--dry-run', action='store_true', help='Check source data and preview selections/skips; write nothing')
     cli = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     try:
         args, profile = read_config(cli.config)
         print(f'Input: {args.input}\nOutput: {args.output}\nPhase: {profile.phases[0]} | task[0]: {profile.tasks[0]}', flush=True)
         print('Cameras: ' + ', '.join(profile.camera_names), flush=True)
-        if cli.dry_run:
-            preview(args, profile)
-        else:
-            exporter.export(args, profile)
+        with read_processed_data(args.input, profile.phases[0]):
+            if cli.dry_run:
+                preview(args, profile)
+            else:
+                exporter.export(args, profile, plan=plan_export)
+                print(f'Input check report: {args.output / "preflight_report.json"}', flush=True)
     except (ValueError, OSError) as exc:
         parser.exit(1, f'Export error: {exc}\n')
 

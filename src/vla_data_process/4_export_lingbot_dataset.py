@@ -69,7 +69,10 @@ PAIRED_RGBD = ExportProfile(NAME, ('pickup', 'release'), tuple(TASKS), True)
 
 
 def read_json(path):
-    return json.loads(Path(path).read_text())
+    try:
+        return json.loads(Path(path).read_text(encoding='utf-8'))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f'{path}: {exc}') from exc
 
 
 def write_json(path, value):
@@ -86,57 +89,59 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def read_episode(root, phase_dir, phase, profile):
+    if not (root/'annotation.json').is_file():
+        raise ValueError(f'Missing annotation.json: {root}')
+    annotation = read_json(root/'annotation.json')
+    provenance = read_json(root/'provenance.json')
+    if annotation['phase'] != phase or provenance['phase'] != phase:
+        raise ValueError(f'Phase mismatch: {root}')
+    if annotation.get('camera') != CAMERAS[0] or annotation.get('reference_frame') != 0:
+        raise ValueError(f'Expected head-camera first-frame coordinates: {root}')
+    if annotation.get('source',{}).get('source_frame_range') != provenance['source_frame_range']:
+        raise ValueError(f'Stale annotation range: {root}')
+    if annotation.get('source',{}).get('source_episode') != provenance['source_episode']:
+        raise ValueError(f'Stale annotation source: {root}')
+    identity = annotation.get(f'{phase}_identity_verification',{})
+    if identity.get('same_held_object') is not True:
+        raise ValueError(f'Unverified object identity: {root}; rerun scripts 2/3')
+    data_files = list((root/'raw/data').rglob('*.parquet'))
+    if len(data_files) != 1:
+        raise ValueError(f'Expected one source episode parquet, found {len(data_files)}: {root}')
+    info = read_json(root/'raw/meta/info.json')
+    missing = set(profile.columns) - set(info['features'])
+    if missing:
+        raise ValueError(f'Missing required camera/robot features {sorted(missing)}: {root}')
+    for key in ['action','observation.state']:
+        if info['features'][key].get('names') != JOINT_NAMES:
+            raise ValueError(f'Unexpected ALOHA joint order for {key}: {root}')
+    for camera in profile.cameras:
+        camera_feature = info['features'][camera]
+        shape = camera_feature.get('shape', [])
+        if camera_feature.get('dtype') != 'image' or len(shape) != 3 or shape[-1] != 3:
+            raise ValueError(f'Expected an HxWx3 RGB feature {camera}: {root}')
+    realsense = None
+    if profile.include_realsense:
+        depth_feature = info['features'][DEPTH_FEATURE]
+        rgb_shape = info['features'][CAMERAS[-1]].get('shape',[])
+        if (depth_feature.get('dtype') != 'depth'
+                or depth_feature.get('encoding') != 'png16'
+                or depth_feature.get('source_dtype') != 'uint16'
+                or depth_feature.get('shape') != rgb_shape[:2]):
+            raise ValueError(f'Expected color-aligned uint16 PNG16 depth feature {DEPTH_FEATURE}: {root}')
+        realsense_path = root/'raw/meta/realsense.json'
+        realsense = read_json(realsense_path) if realsense_path.exists() else None
+    return {'root':root, 'phase':phase, 'relative':str(Path(phase)/root.relative_to(phase_dir)),
+            'group':provenance['source_episode'], 'annotation':annotation,
+            'provenance':provenance,'info':info,'parquet':data_files[0], 'realsense':realsense}
+
+
 def discover(source, profile=PAIRED_RGBD):
     records = []
     for phase in profile.phases:
         phase_dir = source/phase if len(profile.phases) > 1 or (source/phase).is_dir() else source
         for marker in sorted(phase_dir.rglob('split_complete.json')):
-            root = marker.parent
-            if not (root/'annotation.json').exists():
-                raise ValueError(f'Annotation missing: {root}; finish scripts 2/3 first')
-            annotation = read_json(root/'annotation.json')
-            provenance = read_json(root/'provenance.json')
-            if annotation['phase'] != phase or provenance['phase'] != phase:
-                raise ValueError(f'Phase mismatch: {root}')
-            if annotation.get('camera') != CAMERAS[0] or annotation.get('reference_frame') != 0:
-                raise ValueError(f'Expected head-camera first-frame coordinates: {root}')
-            if annotation.get('source',{}).get('source_frame_range') != provenance['source_frame_range']:
-                raise ValueError(f'Stale annotation range: {root}')
-            if annotation.get('source',{}).get('source_episode') != provenance['source_episode']:
-                raise ValueError(f'Stale annotation source: {root}')
-            identity = annotation.get(f'{phase}_identity_verification',{})
-            if identity.get('same_held_object') is not True:
-                raise ValueError(f'Unverified object identity: {root}; rerun scripts 2/3')
-            data_files = list((root/'raw/data').rglob('*.parquet'))
-            if len(data_files) != 1:
-                raise ValueError(f'Expected one source episode parquet: {root}')
-            info = read_json(root/'raw/meta/info.json')
-            for key in ['action','observation.state']:
-                if info['features'][key].get('names') != JOINT_NAMES:
-                    raise ValueError(f'Unexpected ALOHA joint order for {key}: {root}')
-            missing = set(profile.columns) - set(info['features'])
-            if missing:
-                raise ValueError(f'Missing required camera/robot features {sorted(missing)}: {root}')
-            for camera in profile.cameras:
-                camera_feature = info['features'][camera]
-                shape = camera_feature.get('shape', [])
-                if camera_feature.get('dtype') != 'image' or len(shape) != 3 or shape[-1] != 3:
-                    raise ValueError(f'Expected an HxWx3 RGB feature {camera}: {root}')
-            realsense = None
-            if profile.include_realsense:
-                depth_feature = info['features'][DEPTH_FEATURE]
-                rgb_shape = info['features'][CAMERAS[-1]].get('shape',[])
-                if (depth_feature.get('dtype') != 'depth'
-                        or depth_feature.get('encoding') != 'png16'
-                        or depth_feature.get('source_dtype') != 'uint16'
-                        or depth_feature.get('shape') != rgb_shape[:2]):
-                    raise ValueError(f'Expected color-aligned uint16 PNG16 depth feature {DEPTH_FEATURE}: {root}')
-                realsense_path = root/'raw/meta/realsense.json'
-                realsense = read_json(realsense_path) if realsense_path.exists() else None
-            records.append({'root':root, 'phase':phase, 'relative':str(Path(phase)/root.relative_to(phase_dir)),
-                            'group':provenance['source_episode'], 'annotation':annotation,
-                            'provenance':provenance,'info':info,'parquet':data_files[0],
-                            'realsense':realsense})
+            records.append(read_episode(marker.parent, phase_dir, phase, profile))
     if not records:
         raise ValueError(f'No completed pickup/release episodes in {source}')
     groups = {}
@@ -191,20 +196,27 @@ def decode_depth(cell, source_root):
     return array.astype(np.uint16,copy=False)
 
 
-def draw_hint(im, annotation):
-    im = im.copy()
-    draw = ImageDraw.Draw(im)
-    w,h = im.size
+def hint_coordinates(annotation, size):
+    w,h = size
     if annotation['phase'] == 'pickup':
         box = np.asarray(annotation['bbox_xyxy'],dtype=float)
         if box.shape != (4,) or not np.isfinite(box).all() or not (0<=box[0]<box[2]<w and 0<=box[1]<box[3]<h):
             raise ValueError(f'Invalid pickup bbox: {box}')
-        draw.rectangle(box.tolist(),outline=(255,0,0),width=4)
+        return box.tolist()
+    point = np.asarray(annotation['point_xy'],dtype=float)
+    if point.shape != (2,) or not np.isfinite(point).all() or not (0<=point[0]<w and 0<=point[1]<h):
+        raise ValueError(f'Invalid release point: {point}')
+    return point.tolist()
+
+
+def draw_hint(im, annotation):
+    im = im.copy()
+    draw = ImageDraw.Draw(im)
+    coords = hint_coordinates(annotation, im.size)
+    if annotation['phase'] == 'pickup':
+        draw.rectangle(coords,outline=(255,0,0),width=4)
     else:
-        point = np.asarray(annotation['point_xy'],dtype=float)
-        if point.shape != (2,) or not np.isfinite(point).all() or not (0<=point[0]<w and 0<=point[1]<h):
-            raise ValueError(f'Invalid release point: {point}')
-        x,y = point
+        x,y = coords
         draw.ellipse((x-8,y-8,x+8,y+8),fill=(0,100,255),outline='white',width=2)
         draw.line((x-15,y,x+15,y),fill=(0,100,255),width=2)
         draw.line((x,y-15,x,y+15),fill=(0,100,255),width=2)
@@ -558,7 +570,7 @@ def check_paths(source, output):
         raise ValueError('Training output must be separate from processed_data, with neither inside the other')
 
 
-def export(args, profile=PAIRED_RGBD):
+def export(args, profile=PAIRED_RGBD, *, plan=None):
     source=args.input.resolve();output=args.output.resolve()
     check_paths(source, output)
     if not 0<=args.val_ratio<1 or args.horizon<1:
@@ -569,8 +581,12 @@ def export(args, profile=PAIRED_RGBD):
     output.parent.mkdir(parents=True,exist_ok=True)
     with (output.parent/(output.name+'.lock')).open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        records=discover(source, profile)
-        splits=split_groups(records,args.val_ratio,args.seed)
+        input_report = None
+        if plan is None:
+            records=discover(source, profile)
+            splits=split_groups(records,args.val_ratio,args.seed)
+        else:
+            records, splits, input_report = plan(args, profile)
         settings={key:getattr(args,key) for key in ['val_ratio','seed','horizon','hint_layout','pickup_box_mode','release_point_mode']}
         settings['training_root']=str(args.training_root.resolve() if args.training_root else output)
         if profile != PAIRED_RGBD:
@@ -582,6 +598,8 @@ def export(args, profile=PAIRED_RGBD):
                                'annotation':sha256(record['root']/'annotation.json'),
                                'provenance':sha256(record['root']/'provenance.json'),
                                'info':sha256(record['root']/'raw/meta/info.json')})
+            if 'external_images_sha256' in record:
+                signatures[-1]['external_images_sha256'] = record['external_images_sha256']
         identity={'version':VERSION,'settings':settings,'sources':signatures,
                   'template_sha256':sha256(TRAIN_TEMPLATE)}
         digest=hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()
@@ -599,10 +617,18 @@ def export(args, profile=PAIRED_RGBD):
                     for row in read_json(manifest):
                         if sha256(output/split/row['data_path'])!=row['sha256']:
                             raise ValueError('Output file changed; rebuild with --overwrite')
+            if input_report is not None:
+                # Rejections can change even when all exported source bytes are unchanged.
+                with tempfile.TemporaryDirectory(dir=output) as tmp:
+                    path = Path(tmp)/'preflight_report.json'
+                    write_json(path, input_report)
+                    path.replace(output/path.name)
             LOG.info('Unchanged inputs/settings; validated existing output: %s',output)
             return report
         stage=Path(tempfile.mkdtemp(prefix=output.name+'.building-',dir=output.parent))
         try:
+            if input_report is not None:
+                write_json(stage/'preflight_report.json', input_report)
             training=export_split(splits['train'],stage/'train',args,profile)
             export_split(splits['val'],stage/'val',args,profile)
             write_json(stage/'assets/norm_stats'/f'{profile.name}.json',normalization(training,args.horizon))

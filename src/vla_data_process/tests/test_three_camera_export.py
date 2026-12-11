@@ -1,5 +1,6 @@
 """Offline contract tests for the single-phase RGB and legacy paired RGB-D exports."""
 from importlib import import_module
+import fcntl
 import io
 import json
 from pathlib import Path
@@ -185,3 +186,136 @@ def test_rejects_overlapping_or_unmanaged_output(tmp_path):
     with pytest.raises(ValueError, match='unmanaged'):
         exp.export(args, profile)
     assert not list(args.output.iterdir())
+
+
+def test_report_and_export_only_usable_episodes(tmp_path, caplog, capsys):
+    root = tmp_path/'processed_data'
+    for name in ('good1', 'good2', 'missing', 'unfinished', 'bad_box', 'bad_json', 'unverified', 'bad_parquet'):
+        episode(root, name)
+    def take(name):
+        return root/'pickup'/name/'take-01'
+    (take('missing')/'annotation.json').unlink()
+    exp.write_json(take('missing')/'pickup_report.json', [{'status': 'failed', 'error': 'wrong banana'}])
+    (take('unfinished')/'split_complete.json').unlink()
+    ann = exp.read_json(take('bad_box')/'annotation.json')
+    exp.write_json(take('bad_box')/'annotation.json', dict(ann, bbox_xyxy=[0, 0, 1000, 1000]))
+    (take('bad_json')/'provenance.json').write_text('{')
+    ann = exp.read_json(take('unverified')/'annotation.json')
+    exp.write_json(take('unverified')/'annotation.json', dict(ann, pickup_identity_verification={'same_held_object': False}))
+    next(take('bad_parquet').rglob('*.parquet')).write_bytes(b'not parquet')
+    (root/'pickup/review_comparisons/other/take-01').mkdir(parents=True)
+    (root/'pickup/empty/take-02').mkdir(parents=True)
+    # Display videos and RealSense are not inputs for three-camera training.
+    path = config(tmp_path)
+    base = ['--config', str(path)]
+    cli.main(base + ['--dry-run'])
+    assert '9 candidates | 2 accepted | 7 skipped' in capsys.readouterr().out
+    assert 'SKIP pickup/missing/take-01: ValueError: Missing: annotation.json' in caplog.text
+    assert not (tmp_path/'training').exists()
+
+    cli.main(base)
+    args, profile = cli.read_config(path)
+    report = exp.read_json(args.output/'preflight_report.json')
+    assert (report['total'], report['accepted'], report['skipped_count']) == (9, 2, 7)
+    assert report['splits'] == {'train': 1, 'val': 1}
+    rejected = {r['episode']: r['reason'] for r in report['skipped']}
+    assert len(rejected) == 7 and 'split_complete.json' in rejected['pickup/empty/take-02']
+    assert 'Invalid pickup bbox' in rejected['pickup/bad_box/take-01']
+    assert 'last pickup error: wrong banana' in rejected['pickup/missing/take-01']
+    parts = exp.read_json(args.output/'original_episode_ids.json')
+    assert set(parts['train'] + parts['val']) == {'pickup/good1/take-01', 'pickup/good2/take-01'}
+    assert exp.read_json(args.output/'assets/norm_stats'/f'{profile.name}.json')['count'] == 4
+    assert not (take('missing')/'annotation.json').exists()
+
+
+def test_payload_errors_and_format_outlier_do_not_discard_good_takes(tmp_path):
+    dataset = tmp_path/'processed_data'
+    for name in ('00-outlier', 'A', 'B', 'bad_wrist', 'nan_action', 'missing_column', 'wrong_length'):
+        file = episode(dataset, name)
+        info = dataset/'pickup'/name/'take-01/raw/meta/info.json'
+        table = pq.read_table(file)
+        if name == '00-outlier':
+            exp.write_json(info, dict(exp.read_json(info), fps=25))
+        elif name == 'bad_wrist':
+            cam = exp.CAMERAS[2]
+            cells = table[cam].to_pylist()
+            cells[2] = {'bytes': b'broken frame', 'path': None}
+            pq.write_table(exp.replace(table, cam, cells), file)
+        elif name == 'nan_action':
+            values = table['action'].to_pylist()
+            values[1][2] = float('nan')
+            pq.write_table(exp.replace(table, 'action', values), file)
+        elif name == 'missing_column':
+            pq.write_table(table.drop([exp.CAMERAS[1]]), file)
+        elif name == 'wrong_length':
+            pq.write_table(table.slice(0, 3), file)
+    path = config(tmp_path)
+    cli.main(['--config', str(path)])
+    root = cli.read_config(path)[0].output
+    report = exp.read_json(root/'preflight_report.json')
+    reasons = {s['episode'].split('/')[1]: s['reason'] for s in report['skipped']}
+    assert report['accepted'] == 2
+    assert 'frame 2' in reasons['bad_wrist'] and 'action' in reasons['nan_action']
+    assert 'Parquet column' in reasons['missing_column'] and 'rows' in reasons['wrong_length']
+    assert 'FPS' in reasons['00-outlier']
+
+
+def test_skips_refresh_on_reuse_repairs_rejoin_and_all_invalid_preserves_export(tmp_path):
+    ds = tmp_path/'processed_data'
+    episode(ds, 'A')
+    path = config(tmp_path)
+    base = ['--config', str(path)]
+    cli.main(base)  # one healthy recording remains: train only even with val_ratio > 0
+    output = cli.read_config(path)[0].output
+    old_manifest = (output/'export_manifest.json').read_bytes()
+    episode(ds, 'B')
+    annotation = ds/'pickup/B/take-01/annotation.json'
+    saved = annotation.read_bytes()
+    annotation.unlink()
+    cli.main(base)
+    assert (output/'export_manifest.json').read_bytes() == old_manifest
+    assert not (output.parent/'result.previous').exists()
+    assert exp.read_json(output/'preflight_report.json')['skipped_count'] == 1
+    annotation.write_bytes(saved)
+    cli.main(base)
+    assert exp.read_json(output/'preflight_report.json')['accepted'] == 2
+    assert (output/'val/meta/info.json').is_file()
+    assert (output.parent/'result.previous/export_manifest.json').read_bytes() == old_manifest
+    manifest = (output/'export_manifest.json').read_bytes()
+    for ann in ds.rglob('annotation.json'):
+        ann.unlink()
+    with pytest.raises(SystemExit) as exc:
+        cli.main(base)
+    assert exc.value.code == 1
+    assert (output/'export_manifest.json').read_bytes() == manifest
+    assert exp.read_json(output/'preflight_report.json')['accepted'] == 2
+
+
+def test_external_wrist_image_participates_in_export_fingerprint(tmp_path):
+    file = episode(tmp_path/'processed_data', 'A')
+    raw = file.parents[2]
+    external = raw/'wrist.png'
+    table = pq.read_table(file)
+    cam = exp.CAMERAS[2]
+    cells = table[cam].to_pylist()
+    external.write_bytes(cells[0]['bytes'])
+    cells[0] = {'bytes': None, 'path': 'wrist.png'}
+    pq.write_table(exp.replace(table, cam, cells), file)
+    path = config(tmp_path, val_ratio=0)
+    output = cli.read_config(path)[0].output
+    cli.main(['--config', str(path)])
+    original = exp.read_json(output/'export_manifest.json')['fingerprint']
+    Image.new('RGB', (32, 24), 'red').save(external)
+    cli.main(['--config', str(path)])
+    assert exp.read_json(output/'export_manifest.json')['fingerprint'] != original
+
+
+def test_locked_source_is_not_mistaken_for_bad_episodes(tmp_path):
+    ds = tmp_path/'processed_data'
+    episode(ds, 'A')
+    path = config(tmp_path)
+    with (ds/'.pipeline.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(SystemExit) as exc:
+            cli.main(['--config', str(path)])
+        assert exc.value.code == 1 and not (tmp_path/'training').exists()
