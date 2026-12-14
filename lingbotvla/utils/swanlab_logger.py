@@ -6,7 +6,7 @@ import os
 import select
 import subprocess
 import sys
-from contextlib import redirect_stdout, suppress
+from contextlib import suppress
 from pathlib import Path
 from typing import Optional
 
@@ -32,13 +32,16 @@ class SwanLabLogger:
         except OSError as exc:
             raise RuntimeError(f"Cannot start the SwanLab Python interpreter: {python}") from exc
 
-        # Wait for one readiness byte before loading the model. SDK output goes to stderr.
+        # Only the worker's ready signal goes through this pipe, including for SDKs
+        # which write directly to the stdout file descriptor.
         stdout = self._process.stdout
         try:
-            if not select.select([stdout], [], [], 30)[0] or stdout.read(1) != "1":
+            if not select.select([stdout], [], [], 30)[0]:
+                raise RuntimeError(f"SwanLab startup timed out after 30s using {python}. Check the worker log.")
+            if stdout.read(1) != "1":
                 raise RuntimeError(
-                    f"SwanLab startup failed. Check the error above and install "
-                    f"'swanlab[dashboard]==0.7.20' in the environment at {python}."
+                    f"SwanLab worker exited before becoming ready using {python}. "
+                    "Check the worker traceback above and --train.swanlab_python."
                 )
         except BaseException:
             self._process.kill()
@@ -88,9 +91,24 @@ def start_swanlab(*, enabled: bool, global_rank: int, output_dir: str, python_pa
     return SwanLabLogger(python_path, output_dir)
 
 
+def _print_run_url(run):
+    # 0.10.x uses run.url. 0.7.20 exposes the URL through the public config.
+    # An optional link can be unavailable after an SDK fallback to offline mode.
+    try:
+        url = getattr(run, "url", None)
+        if not url:
+            url = run.public.cloud.experiment_url
+    except Exception as exc:
+        logger.warning("SwanLab run URL unavailable (%s). Check the SDK log for sync status.", exc)
+        return
+    if url:
+        print(f"SwanLab run: {url}", file=sys.stderr, flush=True)
+
+
 def _write_run(output_dir: str):
-    ready = sys.stdout
-    with redirect_stdout(sys.stderr):
+    # Keep a private copy before importing the SDK or its terminal hooks.
+    with os.fdopen(os.dup(sys.stdout.fileno()), "wb") as ready:
+        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
         import swanlab
 
         run_dir = Path(output_dir).resolve()
@@ -108,18 +126,18 @@ def _write_run(output_dir: str):
                 log_proxy_type="none",
             ),
         )
-        if mode == "cloud":
-            print(f"SwanLab run: {run.public.cloud.experiment_url}", file=sys.stderr, flush=True)
-        ready.write("1")
-        ready.flush()
-        for line in sys.stdin:
-            message = json.loads(line)
-            if message is None:
-                run.finish()
-                return
-            run.log(message["scalars"], step=message["step"])
-        # EOF without the finish marker means the training process stopped early.
-        run.finish(swanlab.State.CRASHED, error="Training stopped before closing the SwanLab logger.")
+        if mode in ("cloud", "online"):
+            _print_run_url(run)
+        ready.write(b"1")
+    for line in sys.stdin:
+        message = json.loads(line)
+        if message is None:
+            run.finish()
+            return
+        run.log(message["scalars"], step=message["step"])
+    # EOF without the finish marker means the training process stopped early.
+    crashed = swanlab.State.CRASHED if hasattr(swanlab, "State") else "crashed"
+    run.finish(crashed, error="Training stopped before closing the SwanLab logger.")
 
 
 if __name__ == "__main__":

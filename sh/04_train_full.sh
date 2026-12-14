@@ -66,13 +66,19 @@ vla_prepare_batch_args "$GLOBAL_BATCH_SIZE"
 
 if [[ -n "$SWANLAB_PYTHON" ]]; then
   if [[ "$SWANLAB_PYTHON" == */* ]]; then
-    SWANLAB_PYTHON="$(vla_resolve_path "$SWANLAB_PYTHON")" || vla_die "无法解析 SwanLab Python：$SWANLAB_PYTHON"
+    # Preserve venv/bin/python, which is often a symlink to the training Python.
+    SWANLAB_PYTHON="$(python -c 'import sys; from pathlib import Path; print(Path(sys.argv[1]).expanduser().absolute())' "$SWANLAB_PYTHON")" \
+      || vla_die "无法解析 SwanLab Python：$SWANLAB_PYTHON"
   else
     SWANLAB_PYTHON="$(command -v "$SWANLAB_PYTHON")" || vla_die "找不到 SwanLab Python：$SWANLAB_PYTHON"
   fi
   [[ -x "$SWANLAB_PYTHON" ]] || vla_die "SwanLab Python 不存在或不可执行：$SWANLAB_PYTHON"
-  "$SWANLAB_PYTHON" -c 'import swanlab' >/dev/null 2>&1 \
-    || vla_die "指定的 Python 未安装 swanlab：$SWANLAB_PYTHON"
+  SWANLAB_VERSION="$("$SWANLAB_PYTHON" -I -c 'from importlib.metadata import version; import swanlab; print(version("swanlab"))')" \
+    || vla_die "指定的 Python 无法导入 swanlab：$SWANLAB_PYTHON"
+  printf 'SwanLab SDK %s (%s)\n' "$SWANLAB_VERSION" "$SWANLAB_PYTHON"
+  if [[ "$SWANLAB_VERSION" != '0.7.20' && "$SWANLAB_VERSION" != '0.10.7' ]]; then
+    printf '提示：当前 SwanLab %s 未在此项目验证，已验证版本为 0.7.20 和 0.10.7。\n' "$SWANLAB_VERSION" >&2
+  fi
 fi
 
 STAMP="$(date +%Y%m%d_%H%M%S)_$$"
