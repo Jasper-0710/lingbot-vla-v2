@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VLA 数据手动复核</title>
+<style>
+  :root { color-scheme: dark; font: 15px/1.5 system-ui, sans-serif; background: #111820; color: #e7edf3; }
+  body { margin: 0 auto; max-width: 1600px; padding: 20px; }
+  h1 { font-size: 24px; margin: 0 0 14px; }
+  h2 { font-size: 17px; margin: 0 0 10px; }
+  .bar, .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 16px; }
+  button, select { font: inherit; color: inherit; background: #273747; border: 1px solid #53687c; border-radius: 6px; padding: 7px 12px; }
+  button { cursor: pointer; }
+  button:hover { background: #34506b; }
+  button.primary { background: #12578f; border-color: #2a83c4; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  select { max-width: min(70vw, 650px); }
+  .layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+  .panel { background: #1b2733; border: 1px solid #35485b; border-radius: 10px; padding: 14px; min-width: 0; }
+  canvas, img, video { display: block; width: 100%; height: auto; background: #080e14; border-radius: 5px; }
+  canvas { touch-action: none; cursor: crosshair; }
+  video { max-height: 520px; }
+  .hint { color: #b3c5d7; font-size: 13px; margin: 9px 0 0; }
+  .status { min-height: 24px; color: #9bd0ff; }
+  .warn { color: #ffb4aa; }
+  .meta { color: #b3c5d7; }
+  .wide { grid-column: 1 / -1; }
+  @media(max-width: 850px) { .layout { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<h1>VLA 数据手动复核</h1>
+<div class="bar">
+  <button id="prev">← 上一条</button>
+  <select id="itemSelect" aria-label="选择视频"></select>
+  <button id="next">下一条 →</button>
+  <span id="counter" class="meta"></span>
+</div>
+<div class="layout">
+  <section class="panel">
+    <h2>首帧 · 在这里修改标注</h2>
+    <canvas id="editor"></canvas>
+    <p id="editHint" class="hint"></p>
+    <div class="actions" style="margin-top:12px">
+      <button id="deleteBox">删除框，重新画</button>
+      <button id="reset">恢复当前标注</button>
+    </div>
+  </section>
+  <section class="panel">
+    <h2>尾帧 · 原始图像</h2>
+    <img id="last" alt="尾帧">
+    <p class="hint">尾帧用于核对实际抓取或放置的物体；标注坐标始终写在首帧。</p>
+  </section>
+  <section class="panel wide">
+    <h2>视频 · 当前正式版本 / 修改预览</h2>
+    <video id="video" controls preload="metadata" playsinline></video>
+    <p id="videoLabel" class="hint"></p>
+  </section>
+</div>
+<div class="actions" style="margin-top:16px">
+  <button id="preview">预览修改后的视频</button>
+  <button id="save" class="primary">保存修改并完成复核</button>
+  <button id="reviewed">标注无误，完成复核</button>
+  <span id="status" class="status" role="status"></span>
+</div>
+<p class="hint">按 pickup 全部条目、再按 release 全部条目复核。← / → 离开当前条目时自动保存并完成复核；↓ 保存并前往下一条。✓ 标记可供本人回看，其他人已完成的条目不会加载。框内拖动可移动；拖动四角可放大或缩小；删除后在首帧拖出新框。release 点可拖动，或点击首帧重设。可先预览修改后的完整视频。</p>
+<script>
+(() => {
+  const token = new URLSearchParams(location.search).get('token') || '';
+  const reviewer = sessionStorage.getItem('vla-reviewer') ||
+    Array.from(crypto.getRandomValues(new Uint8Array(16)), byte=>byte.toString(16).padStart(2,'0')).join('');
+  sessionStorage.setItem('vla-reviewer', reviewer);
+  const $ = id => document.getElementById(id);
+  const canvas = $('editor'), ctx = canvas.getContext('2d');
+  const source = new Image();
+  let items = [], index = -1, detail = null, coords = null, original = null, drag = null, busy = false;
+  const url = (path, params={}) => path + '?' + new URLSearchParams({token, ...params});
+  async function get(path, params={}) {
+    const res = await fetch(url(path, params));
+    const data = await res.json();
+    if (!res.ok) {const error=new Error(data.error || `HTTP ${res.status}`);error.status=res.status;throw error;}
+    return data;
+  }
+  async function post(path, body) {
+    const res = await fetch(url(path), {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    const data = await res.json();
+    if (!res.ok) {const error=new Error(data.error || `HTTP ${res.status}`);error.status=res.status;throw error;}
+    return data;
+  }
+  function status(message, error=false) { $('status').textContent = message; $('status').classList.toggle('warn', error); }
+  function phase() { return detail?.annotation.phase; }
+  function changed() { return JSON.stringify(coords) !== JSON.stringify(original); }
+  function position(ev) {
+    const rect = canvas.getBoundingClientRect();
+    return [Math.max(0, Math.min(canvas.width-1, (ev.clientX-rect.left)*canvas.width/rect.width)),
+            Math.max(0, Math.min(canvas.height-1, (ev.clientY-rect.top)*canvas.height/rect.height))];
+  }
+  function draw() {
+    if (!detail || !source.complete || !source.naturalWidth) return;
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    ctx.drawImage(source,0,0);
+    ctx.lineWidth = Math.max(2, canvas.width/180);
+    if (phase() === 'pickup' && coords) {
+      const [x1,y1,x2,y2]=coords;
+      ctx.strokeStyle='#ff3434'; ctx.strokeRect(x1,y1,x2-x1,y2-y1);
+      const radius=Math.max(5,canvas.width/100);
+      for (const [x,y] of [[x1,y1],[x2,y1],[x1,y2],[x2,y2]]) {
+        ctx.fillStyle='#fff'; ctx.fillRect(x-radius/2,y-radius/2,radius,radius);
+        ctx.strokeRect(x-radius/2,y-radius/2,radius,radius);
+      }
+    } else if (phase() === 'release' && coords) {
+      const [x,y]=coords;
+      ctx.beginPath(); ctx.arc(x,y,Math.max(7,canvas.width/75),0,2*Math.PI);
+      ctx.fillStyle='#0064ff'; ctx.fill(); ctx.strokeStyle='#fff'; ctx.stroke();
+      ctx.strokeStyle='#0064ff'; ctx.beginPath(); ctx.moveTo(x-15,y); ctx.lineTo(x+15,y);
+      ctx.moveTo(x,y-15); ctx.lineTo(x,y+15); ctx.stroke();
+    }
+    $('save').disabled = busy || !coords || !changed();
+    $('preview').disabled = busy || !coords;
+    $('reviewed').disabled = busy || changed();
+    $('deleteBox').disabled = busy || phase() !== 'pickup' || !coords;
+    $('reset').disabled = busy || !changed();
+  }
+  function hit(x,y) {
+    if (!coords) return null;
+    const [x1,y1,x2,y2]=coords, tolerance=Math.max(12,canvas.width/45);
+    for (const [name,cx,cy] of [['tl',x1,y1],['tr',x2,y1],['bl',x1,y2],['br',x2,y2]])
+      if (Math.hypot(x-cx,y-cy)<tolerance) return name;
+    return x>=x1 && x<=x2 && y>=y1 && y<=y2 ? 'move' : null;
+  }
+  canvas.addEventListener('pointerdown', ev => {
+    if (!detail || busy) return;
+    const [x,y]=position(ev);
+    if (phase()==='release') { coords=[x,y]; drag={type:'point'}; }
+    else {
+      const type=hit(x,y) || 'new';
+      drag={type,start:[x,y],box:coords && [...coords]};
+      if (type==='new') coords=[x,y,Math.min(canvas.width-1,x+1),Math.min(canvas.height-1,y+1)];
+    }
+    canvas.setPointerCapture(ev.pointerId); draw();
+  });
+  canvas.addEventListener('pointermove', ev => {
+    if (!drag) return;
+    const [x,y]=position(ev);
+    if (phase()==='release') coords=[x,y];
+    else if (drag.type==='new') {
+      coords=[Math.min(x,drag.start[0]),Math.min(y,drag.start[1]),Math.max(x,drag.start[0]),Math.max(y,drag.start[1])];
+    } else if (drag.type==='move') {
+      const box=drag.box, dx=x-drag.start[0], dy=y-drag.start[1];
+      const mx=Math.max(-box[0],Math.min(canvas.width-1-box[2],dx));
+      const my=Math.max(-box[1],Math.min(canvas.height-1-box[3],dy));
+      coords=[box[0]+mx,box[1]+my,box[2]+mx,box[3]+my];
+    } else {
+      const box=drag.box;
+      let a=drag.type.includes('l') ? x : box[0], b=drag.type.includes('t') ? y : box[1];
+      let c=drag.type.includes('r') ? x : box[2], d=drag.type.includes('b') ? y : box[3];
+      coords=[Math.min(a,c),Math.min(b,d),Math.max(a,c),Math.max(b,d)];
+    }
+    draw();
+  });
+  canvas.addEventListener('pointerup', () => {
+    drag=null;
+    if (phase()==='pickup' && coords && (coords[2]-coords[0]<2 || coords[3]-coords[1]<2)) coords=null;
+    draw();
+  });
+  async function refreshList() {
+    const data=await get('/api/list',{reviewer}); items=data.items;
+    const selected=detail?.id || data.resume_id;
+    $('itemSelect').replaceChildren(...items.map(item => {
+      const option=document.createElement('option'); option.value=item.id;
+      option.textContent=`${item.reviewed?'✓ ':'○ '}${item.episode} / ${item.phase}`; return option;
+    }));
+    if (selected && items.some(item=>item.id===selected)) $('itemSelect').value=selected;
+    return data;
+  }
+  function empty() {
+    detail=null; index=-1; coords=null; original=null;
+    $('counter').textContent='当前没有可领取的未复核数据';
+    $('editHint').textContent='其他人正在复核的条目会暂时隐藏；完成后不会再显示。';
+    $('video').removeAttribute('src'); $('last').removeAttribute('src');
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    for (const id of ['save','reviewed','preview','deleteBox','reset']) $(id).disabled=true;
+  }
+  async function load(i) {
+    if (i<0 || i>=items.length) {empty();return;}
+    let next;
+    try {next=await get('/api/item',{id:items[i].id,reviewer});}
+    catch(error) {
+      if (error.status===409) {
+        await refreshList();
+        if (!items.length) {empty();return;}
+        return load(Math.min(i,items.length-1));
+      }
+      throw error;
+    }
+    index=i; detail=next;
+    const ann=detail.annotation;
+    original=[...(ann.phase==='pickup' ? ann.bbox_xyxy : ann.point_xy)]; coords=[...original];
+    $('itemSelect').value=items[i].id;
+    $('counter').textContent=`${i+1} / ${items.length} · ${items[i].reviewed?'我已复核':'待复核'} · ${detail.frames} 帧`;
+    $('editHint').textContent=ann.phase==='pickup' ? `pickup · ${ann.target} · 拖动框或四角` : `release · ${ann.target} · 拖动或点击蓝点`;
+    $('video').src=url('/api/video',{id:detail.id,rev:detail.revision});
+    $('videoLabel').textContent='当前正式版本';
+    $('last').src=url('/api/last',{id:detail.id});
+    source.onload=() => {canvas.width=source.naturalWidth;canvas.height=source.naturalHeight;draw();};
+    source.src=url('/api/first',{id:detail.id});
+    status(''); draw();
+  }
+  async function work(fn) {
+    if (busy) return;
+    busy=true; draw(); status('处理中…');
+    try {await fn();} catch(error) {status(error.message,true);} finally {busy=false;draw();}
+  }
+  const payload=()=>({id:detail.id, reviewer, revision:detail.revision, coordinates:coords});
+  async function saveCurrent() {
+    if (!coords) throw Error('请先画出框');
+    const result=await post('/api/save',payload());
+    detail.revision=result.revision; original=[...coords];
+    return result;
+  }
+  function navigate(i) {
+    if (i<0 || i>=items.length) return;
+    work(async()=>{
+      const target=items[i].id;
+      if (detail) await saveCurrent();
+      await refreshList();
+      const targetIndex=items.findIndex(item=>item.id===target);
+      await load(targetIndex>=0?targetIndex:Math.min(i,items.length-1));
+    });
+  }
+  function finishAndNext(markOnly=false) {
+    work(async()=>{
+      if (!detail) return;
+      const nextId=items.slice(index+1).find(item=>!item.reviewed)?.id;
+      if (markOnly) await post('/api/reviewed',payload());
+      else await saveCurrent();
+      await refreshList();
+      const nextIndex=items.findIndex(item=>item.id===nextId && !item.reviewed);
+      const fallback=items.findIndex(item=>!item.reviewed);
+      if (nextIndex<0 && fallback<0) {empty();status('当前可复核条目已完成。');return;}
+      await load(nextIndex>=0?nextIndex:fallback);
+    });
+  }
+  $('prev').onclick=()=>navigate(index-1);
+  $('next').onclick=()=>navigate(index+1);
+  $('itemSelect').onchange=ev=>navigate(items.findIndex(item=>item.id===ev.target.value));
+  $('deleteBox').onclick=()=>{coords=null;draw();status('框已清除；在首帧拖出新框后保存。');};
+  $('reset').onclick=()=>{coords=[...original];draw();status('已恢复当前标注。');};
+  $('preview').onclick=()=>work(async()=>{
+    if (!coords) throw Error('请先画出框');
+    const result=await post('/api/preview',payload());
+    $('video').src=url('/api/preview',{name:result.name});
+    $('videoLabel').textContent='修改预览（尚未保存）';
+    status('预览已生成；核对后点击保存。');
+  });
+  $('save').onclick=()=>finishAndNext();
+  $('reviewed').onclick=()=>finishAndNext(true);
+  document.addEventListener('keydown',ev=>{
+    if (['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName)) return;
+    if (ev.key==='ArrowLeft' || ev.key==='ArrowRight') {ev.preventDefault();navigate(index+(ev.key==='ArrowLeft'?-1:1));}
+    if (ev.key==='ArrowDown') {ev.preventDefault();finishAndNext();}
+  });
+  setInterval(()=>{
+    if (detail && !busy) post('/api/heartbeat',{id:detail.id,reviewer}).catch(e=>status(e.message,true));
+  },60000);
+  setInterval(()=>{
+    if (!detail && !busy) refreshList().then(data=>{
+      if (data.resume_id) load(items.findIndex(item=>item.id===data.resume_id));
+    }).catch(e=>status(e.message,true));
+  },15000);
+  window.addEventListener('beforeunload',()=>{
+    if (detail) navigator.sendBeacon(url('/api/release'),new Blob([JSON.stringify({id:detail.id,reviewer})],{type:'application/json'}));
+  });
+  refreshList().then(data=>data.resume_id?load(items.findIndex(item=>item.id===data.resume_id)):empty()).catch(e=>status(e.message,true));
+})();
+</script>
+</body>
+</html>

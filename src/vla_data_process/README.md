@@ -230,6 +230,24 @@ python src/vla_data_process/6_review_annotations.py --input /path/to/processed_d
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q src/vla_data_process/tests/test_simple_review.py
 ```
 
+## 脚本 9：浏览器手动复核
+
+先运行 `run_pipeline.py` 和脚本 6，再启动手动复核服务：
+
+```bash
+python src/vla_data_process/9_manual_review.py
+```
+
+终端会打印含随机访问令牌的网址。在本机运行时直接打开；在远端服务器运行时，从本机建立 SSH 端口转发 `ssh -L 8765:127.0.0.1:8765 用户@服务器`，然后把打印网址中的主机名改为 `127.0.0.1`，在本机浏览器打开。默认只监听服务器的 `127.0.0.1`；如需直接监听其他网卡可指定 `--host 0.0.0.0 --port 8765`，建议仍通过 SSH 转发访问。支持 `--input /path/to/processed_data`、`--episode PICKPLACE_021`、`--config` 和 `--token`。
+
+页面按阶段排序：先逐条复核所有 pickup，再逐条复核所有 release。←/→ 离开当前条目时会自动保存并记为已复核，不弹确认框；↓ 保存当前条目并进入下一条，若坐标没改也会记为已复核。复核者可以回看自己已完成的条目。在首帧拖动 pickup 框可移动，拖四角可放大或缩小，点击“删除框，重新画”后拖出新框；release 点可拖动或点击重设。可先点击“预览修改后的视频”检查完整展示。不能把空框保存为有效标注。
+
+保存会更新原阶段目录的 `annotation.json`、`first_frame_annotated.png`、`visualization.mp4` 和处理结果索引，保留原始 Parquet 与动作数据；框的中心及归一化坐标、点的归一化坐标会一起更新。例如正式视频在 `processed_data/pickup/PICKPLACE_021/take-01/visualization.mp4`。修改前后的标注快照及 `before.mp4`、`after.mp4` 保存在 `processed_data/manual_review_history/<episode>/take-*/<phase>/<时间编号>/`，标注内也附有简短的手动修改记录。`processed_data/manual_review_progress.json` 记录每个阶段条目的复核状态；重新启动时打开第一条未完成数据。若流水线重建了标注，文件指纹变化会使该条重新待复核。保存使用与流水线、脚本 6/7 共用的 `.pipeline.lock`，请勿同时运行这些写入操作。
+
+少量复核者直接使用同一个链接即可，无需账号。每个浏览器标签页会领取当前条目；其他人列表中会隐藏正在被领取和已经复核的条目，而本人已完成的条目带 ✓ 可回看。切换条目时会完成当前复核；关闭页面且未离开当前条目时会释放领取，异常断线的领取在 15 分钟后自动失效，防止仅打开过的数据永久漏审。页面保持打开时每分钟续期。领取、保存和完成状态均受 `.pipeline.lock` 保护，若另一人先完成了当前条目，旧页面不能再覆盖其结果。无人可领时页面会每 15 秒检查一次新条目。共享处理目录上运行多个脚本 9 服务时，同样使用该进度文件协调。
+
+复核完成后运行脚本 7，会从正式目录读取最新 `annotation.json` 与原始 Parquet，按新框或点重新绘制训练图像；导出不读取展示用的 `visualization.mp4`。脚本 7 的指纹包含每条 `annotation.json` 的哈希，改动后再次运行会重建导出结果，无需 `--overwrite`。默认配置只导出 pickup；要导出 release，需把导出配置的 `phase` 和 `input` 指向 release。
+
 ## 脚本 7：单阶段三路 RGB 训练集
 
 已经复核过的 `processed_data/pickup` 可以直接导出，无需 `release` 配对，也不用先运行脚本 4/5。只读每条轨迹正式目录里的 `annotation.json` 和 `raw/`，不读取 `review_comparisons/` 或展示 MP4，不请求模型、不启动训练。请在复核结束后运行。
