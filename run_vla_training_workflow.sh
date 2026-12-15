@@ -4,12 +4,18 @@ set -Eeuo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
+source "$ROOT/sh/vla_training_common.sh"
+INVOCATION=("$0" "$@")
 
 EXPORT_CONFIG=""
 TRAIN_CONFIG=""
 DATASET_OVERRIDE=""
 GPU_IDS="${CUDA_VISIBLE_DEVICES:-}"
 GLOBAL_BATCH_SIZE=""
+FSDP_LAYOUT=""
+SWANLAB_MODE_ARG=""
+PROMPT_KEY=0
+SKIP_CLOUD_PROBE=0
 FULL_STEPS=""
 SAVE_STEPS=""
 SMOKE_STEPS=2
@@ -33,13 +39,16 @@ Optional:
   --dataset-root PATH        Existing LeRobot export root; use with --skip-export.
   --gpus IDS                 GPU IDs, e.g. 2,3,4,5. Defaults to CUDA_VISIBLE_DEVICES,
                              then all GPUs reported by nvidia-smi.
-  --global-batch-size N      Override global batch; must match micro_batch_size x
-                             data-parallel size x gradient_accumulation_steps.
+  --global-batch-size N      Set the effective batch; infer accumulation from micro batch and DP.
+  --fsdp-layout RxS          Explicit FSDP replicas x shards, e.g. 3x2 on six GPUs.
   --steps N                  Override full training max_steps; default: YAML value.
   --save-steps N             Override checkpoint save interval; default: YAML value.
   --smoke-steps N            Short training smoke test (default: 2).
   --preview-episodes LIST    Comma-separated zero-based train episode indices (default: 0).
   --swanlab-python PATH       SwanLab environment Python; enables cloud/local SwanLab logging.
+  --swanlab-mode MODE        cloud (includes a CPU probe) or local; requires --swanlab-python.
+  --prompt-key               Read a personal SwanLab cloud key in the terminal for this job.
+  --skip-swanlab-probe        Skip the extra test experiment after a successful cloud check.
   --skip-export              Use an already exported dataset at the export JSON's output path.
   --skip-preview             Skip generating camera preview videos.
   --skip-smoke               Skip the short training test.
@@ -58,17 +67,6 @@ die() {
 
 is_positive_integer() {
   [[ "${1:-}" =~ ^[1-9][0-9]*$ ]]
-}
-
-resolve_from_root() {
-  python - "$1" "$ROOT" <<'PY'
-from pathlib import Path
-import sys
-p = Path(sys.argv[1]).expanduser()
-if not p.is_absolute():
-    p = Path(sys.argv[2]) / p
-print(p.resolve())
-PY
 }
 
 confirm_or_stop() {
@@ -92,6 +90,10 @@ while (($#)); do
     --export-config) (($# >= 2)) || die "--export-config requires a path"; EXPORT_CONFIG="$2"; shift 2 ;;
     --train-config) (($# >= 2)) || die "--train-config requires a path"; TRAIN_CONFIG="$2"; shift 2 ;;
     --dataset-root) (($# >= 2)) || die "--dataset-root requires a path"; DATASET_OVERRIDE="$2"; shift 2 ;;
+    --fsdp-layout) (($# >= 2)) || die "--fsdp-layout requires RxS"; FSDP_LAYOUT="$2"; shift 2 ;;
+    --swanlab-mode) (($# >= 2)) || die "--swanlab-mode requires cloud or local"; SWANLAB_MODE_ARG="$2"; shift 2 ;;
+    --prompt-key) PROMPT_KEY=1; shift ;;
+    --skip-swanlab-probe) SKIP_CLOUD_PROBE=1; shift ;;
     --gpus) (($# >= 2)) || die "--gpus requires a comma-separated list"; GPU_IDS="$2"; shift 2 ;;
     --global-batch-size) (($# >= 2)) || die "--global-batch-size requires a number"; GLOBAL_BATCH_SIZE="$2"; shift 2 ;;
     --steps) (($# >= 2)) || die "--steps requires a number"; FULL_STEPS="$2"; shift 2 ;;
@@ -109,28 +111,18 @@ while (($#)); do
 done
 
 [[ -n "$EXPORT_CONFIG" ]] || die "Pass --export-config to select the source dataset and export settings."
-EXPORT_CONFIG="$(resolve_from_root "$EXPORT_CONFIG")"
+EXPORT_CONFIG="$(vla_resolve_path "$EXPORT_CONFIG")"
 [[ -f "$EXPORT_CONFIG" ]] || die "Export config not found: $EXPORT_CONFIG"
 
-if [[ -z "$GPU_IDS" ]]; then
-  command -v nvidia-smi >/dev/null 2>&1 || die "Set --gpus or CUDA_VISIBLE_DEVICES; nvidia-smi is unavailable."
-  GPU_IDS="$(nvidia-smi --query-gpu=index --format=csv,noheader | awk 'NF { printf "%s%s", sep, $1; sep="," }')"
-fi
-GPU_IDS="$(printf '%s' "$GPU_IDS" | tr -d '[:space:]')"
-[[ -n "$GPU_IDS" && "$GPU_IDS" != -1 ]] || die "No visible GPU IDs. Pass --gpus, for example --gpus 2,3."
-[[ "$GPU_IDS" != ,* && "$GPU_IDS" != *, && "$GPU_IDS" != *,,* ]] || die "Invalid GPU list: $GPU_IDS"
-IFS=',' read -r -a GPU_ARRAY <<< "$GPU_IDS"
-GPU_COUNT="${#GPU_ARRAY[@]}"
+vla_select_gpus "$GPU_IDS"
+GPU_IDS="$VLA_GPU_IDS"
+GPU_COUNT="$VLA_GPU_COUNT"
 
 is_positive_integer "$SMOKE_STEPS" || die "--smoke-steps must be a positive integer."
 [[ -z "$GLOBAL_BATCH_SIZE" ]] || is_positive_integer "$GLOBAL_BATCH_SIZE" || die "--global-batch-size must be a positive integer."
 [[ -z "$FULL_STEPS" ]] || is_positive_integer "$FULL_STEPS" || die "--steps must be a positive integer."
 [[ -z "$SAVE_STEPS" || "$SAVE_STEPS" == 0 ]] || is_positive_integer "$SAVE_STEPS" || die "--save-steps must be zero or a positive integer."
-[[ -z "$SWANLAB_PYTHON" ]] || [[ -x "$SWANLAB_PYTHON" ]] || die "SwanLab Python is not executable: $SWANLAB_PYTHON"
-
-command -v python >/dev/null 2>&1 || die "Activate the training Conda environment first (python not found)."
-command -v torchrun >/dev/null 2>&1 || die "torchrun not found; activate the training Conda environment."
-command -v ffmpeg >/dev/null 2>&1 || die "ffmpeg is required for camera preview generation."
+[[ -z "$SWANLAB_MODE_ARG" || -n "$SWANLAB_PYTHON" ]] || die "--swanlab-mode requires --swanlab-python"
 
 EXPORT_META="$(python - "$EXPORT_CONFIG" <<'PY'
 import json
@@ -159,21 +151,15 @@ SOURCE_DATA="${EXPORT_FIELDS[0]}"
 DATASET_ROOT="${EXPORT_FIELDS[1]}"
 if [[ -n "$DATASET_OVERRIDE" ]]; then
   (( SKIP_EXPORT )) || die "--dataset-root selects an existing export; pass --skip-export with it."
-  DATASET_ROOT="$(resolve_from_root "$DATASET_OVERRIDE")"
+  DATASET_ROOT="$(vla_resolve_path "$DATASET_OVERRIDE")"
 fi
 PHASE="${EXPORT_FIELDS[2]}"
 DATA_NAME="${EXPORT_FIELDS[3]}"
 
-if [[ -z "$TRAIN_CONFIG" ]]; then
-  TRAIN_CONFIG="$DATASET_ROOT/configs/train.yaml"
-else
-  TRAIN_CONFIG="$(resolve_from_root "$TRAIN_CONFIG")"
-fi
-
 STAMP="$(date +%Y%m%d_%H%M%S)"
 RUN_ROOT="$ROOT/outputs/vla_workflow_runs/${DATA_NAME}_${STAMP}_$$"
 mkdir -p "$RUN_ROOT"
-printf '%q ' "$0" "$@" > "$RUN_ROOT/invocation.txt"
+printf '%q ' "${INVOCATION[@]}" > "$RUN_ROOT/invocation.txt"
 printf '\n' >> "$RUN_ROOT/invocation.txt"
 cp -- "$EXPORT_CONFIG" "$RUN_ROOT/export_config.json"
 
@@ -190,92 +176,31 @@ printf 'Source dataset: %s\nExported dataset: %s\nPhase: %s\nGPUs: %s (%s proces
 
 if (( ! SKIP_EXPORT )); then
   printf '\n[1/4] Export LeRobot training dataset\n'
-  python -u src/vla_data_process/7_export_three_camera_dataset.py \
-    --config "$EXPORT_CONFIG" 2>&1 | tee "$RUN_ROOT/export.log"
+  bash sh/01_export_training_dataset.sh --config "$EXPORT_CONFIG" 2>&1 | tee "$RUN_ROOT/export.log"
 else
   printf '\n[1/4] Skipping export; checking existing dataset\n'
 fi
 
-[[ -d "$DATASET_ROOT/train" ]] || die "Train split not found: $DATASET_ROOT/train"
-[[ -f "$DATASET_ROOT/train/meta/info.json" ]] || die "Train LeRobot metadata missing under $DATASET_ROOT/train"
-[[ -f "$DATASET_ROOT/train/meta/source_manifest.json" ]] || die "Train source manifest missing under $DATASET_ROOT/train"
-[[ -f "$DATASET_ROOT/assets/norm_stats/${DATA_NAME}.json" ]] || die "Training normalization stats missing: $DATASET_ROOT/assets/norm_stats/${DATA_NAME}.json"
-[[ -f "$TRAIN_CONFIG" ]] || die "Training YAML not found: $TRAIN_CONFIG"
+vla_prepare_dataset "$DATASET_ROOT"
+vla_prepare_train_config "$TRAIN_CONFIG"
+vla_prepare_batch_args "$GLOBAL_BATCH_SIZE" "$FSDP_LAYOUT"
+TRAIN_CONFIG="$VLA_TRAIN_CONFIG"
 cp -- "$TRAIN_CONFIG" "$RUN_ROOT/train_config.yaml"
-
-python - "$DATASET_ROOT" "$DATA_NAME" <<'PY'
-import json
-import sys
-from pathlib import Path
-root = Path(sys.argv[1])
-data_name = sys.argv[2]
-info = json.loads((root / 'train/meta/info.json').read_text(encoding='utf-8'))
-stats = json.loads((root / 'assets/norm_stats' / f'{data_name}.json').read_text(encoding='utf-8'))
-if stats.get('count') != info.get('total_frames'):
-    raise SystemExit(f"Norm stats count {stats.get('count')} != train frames {info.get('total_frames')}")
-print(f"Dataset check OK: {info.get('total_episodes')} train episodes, {info.get('total_frames')} frames, {info.get('fps')} Hz")
-print(f"Norm stats OK: {root / 'assets/norm_stats' / f'{data_name}.json'} | count={stats['count']}")
-PY
-
-TRAIN_META="$(python - "$TRAIN_CONFIG" "$GPU_COUNT" <<'PY'
-import sys
-import yaml
-from pathlib import Path
-config = yaml.safe_load(Path(sys.argv[1]).read_text(encoding='utf-8'))
-data, train = config.get('data', {}), config.get('train', {})
-world = int(sys.argv[2])
-micro = int(train.get('micro_batch_size', 1))
-accum = int(train.get('gradient_accumulation_steps', 1))
-ulysses = int(train.get('ulysses_parallel_size', 1))
-if ulysses < 1 or world % ulysses:
-    raise SystemExit(f'GPU process count {world} must be divisible by ulysses_parallel_size={ulysses}')
-dp = world // ulysses
-print(data.get('data_name', ''))
-print(micro)
-print(accum)
-print(dp)
-print(train.get('global_batch_size') or '')
-print(train.get('max_steps') or '')
-print(train.get('save_steps') or 0)
-PY
-)" || die "Could not parse training YAML: $TRAIN_CONFIG"
-mapfile -t TRAIN_FIELDS <<< "$TRAIN_META"
-((${#TRAIN_FIELDS[@]} == 7)) || die "Could not read training batch settings from YAML."
-CONFIG_DATA_NAME="${TRAIN_FIELDS[0]}"
-MICRO_BATCH="${TRAIN_FIELDS[1]}"
-GRAD_ACCUM="${TRAIN_FIELDS[2]}"
-DATA_PARALLEL_SIZE="${TRAIN_FIELDS[3]}"
-CONFIG_GLOBAL_BATCH="${TRAIN_FIELDS[4]}"
-CONFIG_MAX_STEPS="${TRAIN_FIELDS[5]}"
-CONFIG_SAVE_STEPS="${TRAIN_FIELDS[6]}"
-EXPECTED_GLOBAL_BATCH=$((MICRO_BATCH * GRAD_ACCUM * DATA_PARALLEL_SIZE))
-DATA_ARGS=(--data.data_name "$DATA_NAME"
-  --data.train_path "$DATASET_ROOT/train"
-  --data.robot_config_root "$DATASET_ROOT/configs/robot_configs"
-  --data.norm_stats_file "$DATASET_ROOT/assets/norm_stats/${DATA_NAME}.json")
-
-if [[ -n "$GLOBAL_BATCH_SIZE" && "$GLOBAL_BATCH_SIZE" -ne "$EXPECTED_GLOBAL_BATCH" ]]; then
-  die "Global batch $GLOBAL_BATCH_SIZE is incompatible with this run: micro_batch_size=$MICRO_BATCH x data_parallel_size=$DATA_PARALLEL_SIZE x gradient_accumulation_steps=$GRAD_ACCUM = $EXPECTED_GLOBAL_BATCH. Adjust GPU count/config or use the computed batch."
-fi
-if [[ -n "$CONFIG_GLOBAL_BATCH" && "$CONFIG_GLOBAL_BATCH" -ne "$EXPECTED_GLOBAL_BATCH" ]]; then
-  die "Training YAML global_batch_size=$CONFIG_GLOBAL_BATCH conflicts with its effective batch $EXPECTED_GLOBAL_BATCH."
-fi
-GLOBAL_BATCH_ARG=()
-if [[ -n "$GLOBAL_BATCH_SIZE" ]]; then
-  GLOBAL_BATCH_ARG=(--train.global_batch_size "$GLOBAL_BATCH_SIZE")
-fi
+TRAIN_OPTIONS=(--dataset "$DATASET_ROOT" --train-config "$TRAIN_CONFIG" --gpus "$GPU_IDS"
+  --global-batch-size "$VLA_GLOBAL_BATCH" --fsdp-layout "${VLA_REPLICAS}x${VLA_SHARDS}")
 
 {
   printf 'run_root=%s\n' "$RUN_ROOT"
   printf 'source_data=%s\n' "$SOURCE_DATA"
   printf 'exported_dataset=%s\n' "$DATASET_ROOT"
-  printf 'phase=%s\ndata_name=%s\n' "$PHASE" "$CONFIG_DATA_NAME"
+  printf 'phase=%s\ndata_name=%s\n' "$PHASE" "$VLA_DATA_NAME"
   printf 'export_config=%s\ntrain_config=%s\n' "$EXPORT_CONFIG" "$TRAIN_CONFIG"
   printf 'gpus=%s\nprocesses=%s\n' "$GPU_IDS" "$GPU_COUNT"
   printf 'micro_batch_size=%s\ngradient_accumulation_steps=%s\ndata_parallel_size=%s\neffective_global_batch=%s\n' \
-    "$MICRO_BATCH" "$GRAD_ACCUM" "$DATA_PARALLEL_SIZE" "$EXPECTED_GLOBAL_BATCH"
+    "$VLA_MICRO_BATCH" "$VLA_GRAD_ACCUM" "$VLA_DATA_PARALLEL_SIZE" "$VLA_GLOBAL_BATCH"
   printf 'yaml_max_steps=%s\nyaml_save_steps=%s\nrequested_full_steps=%s\nsmoke_steps=%s\npreview_episodes=%s\n' \
-    "$CONFIG_MAX_STEPS" "$CONFIG_SAVE_STEPS" "${FULL_STEPS:-from_yaml}" "$SMOKE_STEPS" "$PREVIEW_EPISODES"
+    "$VLA_CONFIG_MAX_STEPS" "$VLA_CONFIG_SAVE_STEPS" "${FULL_STEPS:-from_yaml}" "$SMOKE_STEPS" "$PREVIEW_EPISODES"
+  printf 'fsdp_layout=%sx%s\n' "$VLA_REPLICAS" "$VLA_SHARDS"
   printf 'swanlab_python=%s\n' "${SWANLAB_PYTHON:-disabled}"
   printf 'git_commit=%s\n' "$(git rev-parse HEAD 2>/dev/null || printf unknown)"
   printf 'export_config_sha256=%s\ntrain_config_sha256=%s\n' \
@@ -292,28 +217,8 @@ PY
 
 if (( ! SKIP_PREVIEW )); then
   printf '\n[2/4] Generate train camera previews for manual inspection\n'
-  IFS=',' read -r -a PREVIEW_ARRAY <<< "$PREVIEW_EPISODES"
-  python - "$DATASET_ROOT/train/meta/source_manifest.json" "${PREVIEW_ARRAY[@]}" <<'PY'
-import json
-import sys
-from pathlib import Path
-rows = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
-indices = [int(v) for v in sys.argv[2:]]
-if not indices:
-    raise SystemExit('No preview episode indices requested')
-for index in indices:
-    if index < 0 or index >= len(rows):
-        raise SystemExit(f'Preview episode {index} is out of range; train split has {len(rows)} episodes')
-    row = rows[index]
-    print(f"Preview train[{index}]: {row['source']} | {row['length']} frames")
-PY
-  for episode in "${PREVIEW_ARRAY[@]}"; do
-    [[ "$episode" =~ ^[0-9]+$ ]] || die "Invalid preview episode index: $episode"
-    printf -v EPISODE_LABEL '%06d' "$episode"
-    python -u src/vla_data_process/8_preview_training_cameras.py \
-      --dataset "$DATASET_ROOT" --split train --episode "$episode" \
-      --output "$RUN_ROOT/previews/train_${EPISODE_LABEL}"
-  done
+  bash sh/02_preview_training_dataset.sh --dataset "$DATASET_ROOT" --split train \
+    --episodes "$PREVIEW_EPISODES" --output-dir "$RUN_ROOT/previews"
   printf 'Open previews under: %s/previews/\n' "$RUN_ROOT"
   confirm_or_stop "Have you inspected the preview videos and want to continue to the training smoke test?"
 else
@@ -322,24 +227,7 @@ fi
 
 if (( ! SKIP_SMOKE )); then
   printf '\n[3/4] Run %s-step training smoke test\n' "$SMOKE_STEPS"
-  SMOKE_RUN="$RUN_ROOT/smoke"
-  mkdir -p "$SMOKE_RUN"
-  python - <<'PY'
-import torch
-if not torch.cuda.is_available():
-    raise SystemExit('CUDA is unavailable in the active Python environment')
-print('CUDA available:', torch.cuda.get_device_name(0))
-PY
-  CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$GPU_IDS" \
-    torchrun --standalone --nproc-per-node="$GPU_COUNT" \
-    tasks/vla/train_lingbotvla.py "$TRAIN_CONFIG" \
-    "${DATA_ARGS[@]}" \
-    "${GLOBAL_BATCH_ARG[@]}" \
-    --train.output_dir "$SMOKE_RUN" \
-    --train.max_steps "$SMOKE_STEPS" \
-    --train.save_hf_weights false \
-    --train.use_swanlab false \
-    2>&1 | tee "$SMOKE_RUN/train.log"
+  bash sh/03_smoke_train.sh "${TRAIN_OPTIONS[@]}" --steps "$SMOKE_STEPS" --output-dir "$RUN_ROOT/smoke"
 else
   printf '\n[3/4] Skipping training smoke test\n'
 fi
@@ -352,24 +240,13 @@ fi
 
 printf '\n[4/4] Start full training\n'
 FULL_RUN="$RUN_ROOT/full_train"
-mkdir -p "$FULL_RUN"
-FULL_ARGS=(--train.output_dir "$FULL_RUN")
-[[ -z "$GLOBAL_BATCH_SIZE" ]] || FULL_ARGS+=(--train.global_batch_size "$GLOBAL_BATCH_SIZE")
-[[ -z "$FULL_STEPS" ]] || FULL_ARGS+=(--train.max_steps "$FULL_STEPS")
-[[ -z "$SAVE_STEPS" ]] || FULL_ARGS+=(--train.save_steps "$SAVE_STEPS")
-if [[ -n "$SWANLAB_PYTHON" ]]; then
-  "$SWANLAB_PYTHON" -c 'import swanlab' >/dev/null 2>&1 || die "swanlab is not installed in $SWANLAB_PYTHON"
-  FULL_ARGS+=(--train.use_swanlab true --train.swanlab_python "$SWANLAB_PYTHON")
-else
-  FULL_ARGS+=(--train.use_swanlab false)
-fi
-
-printf 'Full training output: %s\nLog: %s/full_train.log\n' "$FULL_RUN" "$RUN_ROOT"
-printf 'Checkpoint interval: %s (0 means final checkpoint only)\n' "${SAVE_STEPS:-$CONFIG_SAVE_STEPS}"
-CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$GPU_IDS" \
-  torchrun --standalone --nproc-per-node="$GPU_COUNT" \
-  tasks/vla/train_lingbotvla.py "$TRAIN_CONFIG" \
-  "${DATA_ARGS[@]}" "${GLOBAL_BATCH_ARG[@]}" "${FULL_ARGS[@]}" \
-  2>&1 | tee "$RUN_ROOT/full_train.log"
+FULL_ARGS=(--output-dir "$FULL_RUN")
+[[ -z "$FULL_STEPS" ]] || FULL_ARGS+=(--steps "$FULL_STEPS")
+[[ -z "$SAVE_STEPS" ]] || FULL_ARGS+=(--save-steps "$SAVE_STEPS")
+[[ -z "$SWANLAB_PYTHON" ]] || FULL_ARGS+=(--swanlab-python "$SWANLAB_PYTHON")
+[[ -z "$SWANLAB_MODE_ARG" ]] || FULL_ARGS+=(--swanlab-mode "$SWANLAB_MODE_ARG")
+(( ! PROMPT_KEY )) || FULL_ARGS+=(--prompt-key)
+(( ! SKIP_CLOUD_PROBE )) || FULL_ARGS+=(--skip-swanlab-probe)
+bash sh/04_train_full.sh "${TRAIN_OPTIONS[@]}" "${FULL_ARGS[@]}" 2>&1 | tee "$RUN_ROOT/full_train.log"
 
 printf '\nWorkflow complete. Run artifacts and reproducibility manifest: %s\n' "$RUN_ROOT"

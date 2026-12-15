@@ -180,6 +180,8 @@ The parameter settings in [robotwin_dist_muon.yaml](configs/vla/robotwin/robotwi
 
 For real-world scenarios, see the native-depth training configuration [real_robot.yaml](configs/vla/real_robot/real_robot.yaml). For a reusable end-to-end custom-data fine-tuning workflow, see the [LingBot-VLA v2 Fine-Tuning Guide](docs/lingbot_vla_finetuning_guide.md). For detailed explanations of batch size, gradient accumulation, checkpointing, depth/video distillation, MoE, and optimizer settings, see [Training_Config.md](configs/vla/Training_Config.md).
 
+三路 RGB 抓取和放置任务如何选择新数据集、填写任务指令、抽查训练帧和启动六卡训练，见[服务器训练流程与 SwanLab 故障复盘](docs/pickup_one_box_training.md)。
+
 ## Evaluation and Deployment
 
 ### Open-Loop Evaluation

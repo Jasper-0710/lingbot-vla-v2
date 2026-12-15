@@ -24,11 +24,6 @@ print(value.resolve())
 PY
 }
 
-vla_require_training_runtime() {
-  command -v python >/dev/null 2>&1 || vla_die '找不到 python。请先激活 lingbotvla Conda 环境。'
-  command -v torchrun >/dev/null 2>&1 || vla_die '找不到 torchrun。请先激活 lingbotvla Conda 环境。'
-}
-
 vla_select_gpus() {
   local requested="${1:-}"
   if [[ -z "$requested" ]]; then
@@ -47,6 +42,13 @@ vla_select_gpus() {
 
   local -a ids=()
   IFS=',' read -r -a ids <<< "$requested"
+  local id
+  local -A seen=()
+  for id in "${ids[@]}"; do
+    [[ "$id" =~ ^([0-9]+|GPU-[[:xdigit:]-]+|MIG-[[:alnum:]/-]+)$ ]] || vla_die "GPU 编号或 UUID 无效：$id"
+    [[ ! ${seen[$id]+yes} ]] || vla_die "GPU 列表中重复选择了 $id。"
+    seen[$id]=1
+  done
   VLA_GPU_IDS="$requested"
   VLA_GPU_COUNT="${#ids[@]}"
   (( VLA_GPU_COUNT > 0 )) || vla_die 'GPU 列表为空。'
@@ -73,8 +75,14 @@ info = json.loads(info_path.read_text(encoding='utf-8'))
 manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
 if not isinstance(manifest, list):
     raise SystemExit(f'Invalid source manifest: {manifest_path}')
+if not manifest or not isinstance(info.get('total_frames'), int) or info['total_frames'] < 1:
+    raise SystemExit(f'训练 split 缺少 episode 或帧：{info_path}')
 if len(manifest) != info.get('total_episodes'):
     raise SystemExit('Manifest has {} episodes, metadata says {}'.format(len(manifest), info.get('total_episodes')))
+for row in manifest:
+    parquet = root / 'train' / row['data_path']
+    if not parquet.is_file() or parquet.stat().st_size == 0:
+        raise SystemExit(f'训练 Parquet 缺失或为空：{parquet}')
 for camera in ('cam_high', 'cam_left_wrist', 'cam_right_wrist'):
     key = f'observation.images.{camera}'
     if key not in info.get('features', {}):
@@ -93,16 +101,21 @@ print(stats_files[0])
 print(info.get('total_episodes', ''))
 print(info.get('total_frames', ''))
 print(info.get('fps', ''))
+export_manifest = root / 'export_manifest.json'
+settings = json.loads(export_manifest.read_text(encoding='utf-8'))['settings'] if export_manifest.is_file() else {}
+print('hint_layout={} | box_frames={}'.format(settings.get('hint_layout', '未知'), settings.get('box_frames', '未知')))
 PY
   )" || vla_die "数据集检查失败：$VLA_DATASET_ROOT"
   local -a fields=()
   mapfile -t fields <<< "$metadata"
-  ((${#fields[@]} == 5)) || vla_die '读取数据集统计信息失败。'
+  ((${#fields[@]} == 6)) || vla_die '读取数据集统计信息失败。'
   VLA_DATA_NAME="${fields[0]}"
   VLA_NORM_STATS_FILE="${fields[1]}"
   VLA_TRAIN_EPISODES="${fields[2]}"
   VLA_TRAIN_FRAMES="${fields[3]}"
   VLA_DATA_FPS="${fields[4]}"
+  VLA_HINT_LAYOUT="${fields[5]}"
+  [[ -s "$VLA_DATASET_ROOT/configs/robot_configs/$VLA_DATA_NAME.yaml" ]] || vla_die "缺少所选数据集的机器人配置：$VLA_DATA_NAME.yaml"
   VLA_DATA_ARGS=(
     --data.data_name "$VLA_DATA_NAME"
     --data.train_path "$VLA_DATASET_ROOT/train"
@@ -123,8 +136,10 @@ vla_prepare_train_config() {
 
 vla_prepare_batch_args() {
   local global_batch_override="${1:-}"
+  local layout="${2:-}"
+  [[ -z "$layout" || "$layout" =~ ^[1-9][0-9]*x[1-9][0-9]*$ ]] || vla_die '--fsdp-layout 格式应为 副本数x分片数，例如 3x2。'
   local plan
-  plan="$(python - "$VLA_TRAIN_CONFIG" "$VLA_GPU_COUNT" "$global_batch_override" <<'PY'
+  plan="$(python - "$VLA_TRAIN_CONFIG" "$VLA_GPU_COUNT" "$global_batch_override" "$layout" <<'PY'
 import sys
 from pathlib import Path
 import yaml
@@ -144,8 +159,20 @@ if world % parallel:
 if int(train.get('pipeline_parallel_size', 1)) != 1 or int(train.get('tensor_parallel_size', 1)) != 1:
     raise SystemExit('This project training entrypoint currently requires pipeline_parallel_size=1 and tensor_parallel_size=1')
 data_parallel = world // parallel
+if sys.argv[4]:
+    replicas, shards = map(int, sys.argv[4].split('x'))
+else:
+    replicas = int(train.get('data_parallel_replicate_size', -1))
+    shards = int(train.get('data_parallel_shard_size', -1))
+    if replicas <= 0:
+        replicas = data_parallel // shards if shards > 0 else 1
+    if shards <= 0:
+        shards = data_parallel // replicas
+if replicas < 1 or shards < 1 or replicas * shards != data_parallel:
+    raise SystemExit(f'无效 FSDP 布局：replicate={replicas} × shard={shards}，要求乘积为 DP={data_parallel}')
 micro = int(train.get('micro_batch_size', 1))
-grad = int(train.get('gradient_accumulation_steps', 1) or 1)
+grad_setting = train.get('gradient_accumulation_steps')
+grad = 1 if grad_setting is None else int(grad_setting)
 if micro < 1 or grad < 1:
     raise SystemExit('micro_batch_size and gradient_accumulation_steps must be >= 1')
 if override:
@@ -169,25 +196,29 @@ print(grad)
 print(global_batch)
 print(train.get('max_steps') if train.get('max_steps') is not None else 'unset')
 print(train.get('save_steps', 0) or 0)
+print(replicas)
+print(shards)
+print(f"mixed_precision={train.get('enable_mixed_precision', True)} | fp32={train.get('enable_fp32', False)}")
+print(train.get('save_hf_weights', True))
 PY
-  )" || vla_die "无法从配置计算有效 batch：$VLA_TRAIN_CONFIG"
+  )" || vla_die "训练并行或 batch 配置检查失败：$VLA_TRAIN_CONFIG"
   local -a fields=()
   mapfile -t fields <<< "$plan"
-  ((${#fields[@]} == 6)) || vla_die '读取训练 batch 配置失败。'
+  ((${#fields[@]} == 10)) || vla_die '读取训练 batch 配置失败。'
   VLA_MICRO_BATCH="${fields[0]}"
   VLA_DATA_PARALLEL_SIZE="${fields[1]}"
   VLA_GRAD_ACCUM="${fields[2]}"
   VLA_GLOBAL_BATCH="${fields[3]}"
   VLA_CONFIG_MAX_STEPS="${fields[4]}"
   VLA_CONFIG_SAVE_STEPS="${fields[5]}"
-
-  VLA_BATCH_ARGS=()
-  if [[ -n "$global_batch_override" ]]; then
-    VLA_BATCH_ARGS=(
-      --train.global_batch_size "$VLA_GLOBAL_BATCH"
-      --train.gradient_accumulation_steps "$VLA_GRAD_ACCUM"
-    )
-  fi
+  VLA_REPLICAS="${fields[6]}"
+  VLA_SHARDS="${fields[7]}"
+  VLA_PRECISION="${fields[8]}"
+  VLA_CONFIG_SAVE_HF="${fields[9]}"
+  VLA_BATCH_ARGS=(
+    --train.data_parallel_replicate_size "$VLA_REPLICAS" --train.data_parallel_shard_size "$VLA_SHARDS"
+    --train.global_batch_size "$VLA_GLOBAL_BATCH" --train.gradient_accumulation_steps "$VLA_GRAD_ACCUM"
+  )
 }
 
 vla_print_training_context() {
@@ -195,7 +226,41 @@ vla_print_training_context() {
   printf '训练集：%s episodes | %s frames | %s Hz\n' \
     "$VLA_TRAIN_EPISODES" "$VLA_TRAIN_FRAMES" "$VLA_DATA_FPS"
   printf '训练配置：%s\n' "$VLA_TRAIN_CONFIG"
+  printf '导出提示：%s\n归一化：%s\n' "$VLA_HINT_LAYOUT" "$VLA_NORM_STATS_FILE"
   printf 'GPU：%s（%s 个进程）\n' "$VLA_GPU_IDS" "$VLA_GPU_COUNT"
+  printf 'FSDP：replicate=%s × shard=%s\n精度：%s\n' "$VLA_REPLICAS" "$VLA_SHARDS" "$VLA_PRECISION"
   printf 'Batch：micro=%s × DP=%s × grad_accum=%s = global=%s\n' \
     "$VLA_MICRO_BATCH" "$VLA_DATA_PARALLEL_SIZE" "$VLA_GRAD_ACCUM" "$VLA_GLOBAL_BATCH"
+}
+
+vla_build_train_command() {
+  export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$VLA_GPU_IDS"
+  export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1 TOKENIZERS_PARALLELISM=false
+  export PYTHONPATH="$VLA_WORKFLOW_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+  # Use the same interpreter for checking CUDA and starting torchrun.
+  VLA_COMMAND=("$(command -v python)" -m torch.distributed.run --standalone --nproc-per-node="$VLA_GPU_COUNT"
+    "$VLA_WORKFLOW_ROOT/tasks/vla/train_lingbotvla.py" "$VLA_TRAIN_CONFIG"
+    "${VLA_DATA_ARGS[@]}" "${VLA_BATCH_ARGS[@]}" "$@")
+}
+
+vla_check_visible_devices() {
+  python - "$VLA_GPU_COUNT" <<'PY' || vla_die "当前 Python 看不到选定的全部 GPU：$VLA_GPU_IDS。请检查 Conda 环境和 nvidia-smi。"
+import sys
+import torch
+count = torch.cuda.device_count()
+if count != int(sys.argv[1]) or not torch.cuda.is_available():
+    raise SystemExit(f'{sys.executable}: torch={torch.__version__}, visible GPUs={count}, expected={sys.argv[1]}')
+PY
+}
+
+vla_record_launch() {
+  # Record only known non-secret fields, never dump the process environment.
+  mkdir -p -- "$(dirname -- "$1")"
+  mkdir -- "$1" || vla_die "无法创建新的运行目录：$1"
+  {
+    vla_print_training_context
+    printf 'git=%s\n' "$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    printf 'train.yaml SHA256：'; sha256sum -- "$VLA_TRAIN_CONFIG"
+    printf '训练命令：'; printf '%q ' "${VLA_COMMAND[@]}"; printf '\n'
+  } > "$1/launch.txt"
 }

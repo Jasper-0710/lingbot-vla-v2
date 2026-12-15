@@ -15,13 +15,16 @@ logger = logging.getLogger(__name__)
 
 
 class SwanLabLogger:
-    def __init__(self, python_path: str, output_dir: str):
+    def __init__(self, python_path: str, output_dir: str, *, require_cloud_url: bool = False):
         # Keep the venv's python symlink intact; resolving it would bypass the venv.
         python = Path(python_path).expanduser().absolute()
         env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
+        command = [str(python), "-I", str(Path(__file__).resolve()), output_dir]
+        if require_cloud_url:
+            command.append("--require-cloud-url")
         try:
             self._process = subprocess.Popen(
-                [str(python), "-I", str(Path(__file__).resolve()), output_dir],
+                command,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 text=True,
@@ -39,6 +42,10 @@ class SwanLabLogger:
             if not select.select([stdout], [], [], 30)[0]:
                 raise RuntimeError(f"SwanLab startup timed out after 30s using {python}. Check the worker log.")
             if stdout.read(1) != "1":
+                # On a failed init the ready fd closes before Python prints the
+                # worker traceback. Give it time to report the original error.
+                with suppress(subprocess.TimeoutExpired):
+                    self._process.wait(timeout=5)
                 raise RuntimeError(
                     f"SwanLab worker exited before becoming ready using {python}. "
                     "Check the worker traceback above and --train.swanlab_python."
@@ -54,20 +61,22 @@ class SwanLabLogger:
     def _send(self, message):
         stdin = self._process.stdin
         if stdin.closed:
-            return
+            return False
         try:
             stdin.write(json.dumps(message) + "\n")
+            return True
         except BrokenPipeError:
             logger.warning("SwanLab worker stopped; training can continue with TensorBoard. Check its stderr.")
             with suppress(BrokenPipeError):
                 stdin.close()
+            return False
 
     def log(self, scalars, *, step: int):
         self._send({"step": step, "scalars": {tag: float(value) for tag, value in scalars.items()}})
 
-    def finish(self):
+    def finish(self) -> bool:
         try:
-            self._send(None)
+            sent = self._send(None)
         finally:
             with suppress(BrokenPipeError):
                 self._process.stdin.close()
@@ -77,9 +86,10 @@ class SwanLabLogger:
                 self._process.kill()
                 self._process.wait()
                 logger.warning("SwanLab worker timed out while finishing; some metrics may not have been written.")
-                return
+                return False
         if returncode != 0:
             logger.warning("SwanLab worker exited with status %s; check its stderr.", returncode)
+        return sent and returncode == 0
 
 
 def start_swanlab(*, enabled: bool, global_rank: int, output_dir: str, python_path: Optional[str]):
@@ -103,9 +113,10 @@ def _print_run_url(run):
         return
     if url:
         print(f"SwanLab run: {url}", file=sys.stderr, flush=True)
+    return url
 
 
-def _write_run(output_dir: str):
+def _write_run(output_dir: str, *, require_cloud_url: bool = False):
     # Keep a private copy before importing the SDK or its terminal hooks.
     with os.fdopen(os.dup(sys.stdout.fileno()), "wb") as ready:
         os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
@@ -127,7 +138,10 @@ def _write_run(output_dir: str):
             ),
         )
         if mode in ("cloud", "online"):
-            _print_run_url(run)
+            url = _print_run_url(run)
+            if require_cloud_url and not url:
+                run.finish()
+                raise RuntimeError("Cloud preflight did not receive a SwanLab run URL. Check SDK fallback and network.")
         ready.write(b"1")
     for line in sys.stdin:
         message = json.loads(line)
@@ -141,4 +155,18 @@ def _write_run(output_dir: str):
 
 
 if __name__ == "__main__":
-    _write_run(sys.argv[1])
+    if sys.argv[1] == "--probe-cloud":
+        from tempfile import TemporaryDirectory
+
+        # Exercise the same parent/isolated worker handshake as rank 0. Never attach
+        # a probe to the user's training run, even when SDK resume variables are set.
+        for key in ("SWANLAB_RUN_ID", "SWANLAB_RESUME", "SWANLAB_RUN_DIR", "SWANLAB_EXP_NAME"):
+            os.environ.pop(key, None)
+        os.environ["SWANLAB_MODE"] = "cloud"
+        with TemporaryDirectory(prefix="vla-preflight-") as output_dir:
+            writer = SwanLabLogger(sys.argv[2], output_dir, require_cloud_url=True)
+            writer.log({"probe/ok": 1}, step=1)
+            if not writer.finish():
+                raise SystemExit("Cloud preflight failed while writing or finishing the test experiment.")
+    else:
+        _write_run(sys.argv[1], require_cloud_url="--require-cloud-url" in sys.argv[2:])

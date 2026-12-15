@@ -481,10 +481,8 @@ Distributed checkpoint saved
 ```bash
 viz=/data1/wp_ws/venvs/lingbot-swanlab
 
-if [ ! -x "$viz/bin/swanlab" ]; then
-  python -m venv "$viz"
-  "$viz/bin/python" -m pip install 'swanlab[dashboard]==0.7.20'
-fi
+[ -x "$viz/bin/python" ] || python -m venv "$viz"
+"$viz/bin/python" -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple 'swanlab[dashboard]==0.10.7'
 ```
 
 默认是本地模式，不需要登录，不上传云端。正式训练命令中加入：
@@ -532,20 +530,13 @@ training/lr        学习率
 
 ### 9.2 云端实时同步
 
-云端同步必须在**启动训练之前**设置。先在服务器登录自己的 SwanLab 账号：
+云端同步在启动训练之前设置。多人共用 Ubuntu 账号时，在执行第 10.2 节命令的同一终端隐藏输入自己的 Key。若使用 `sh/04_train_full.sh` 启动脚本 7 导出的数据集，可直接传 `--swanlab-python "$viz/bin/python" --swanlab-mode cloud --prompt-key`。详见[云端预检说明](swanlab_cloud.md)。
 
 ```bash
-viz=/data1/wp_ws/venvs/lingbot-swanlab
-export SWANLAB_SAVE_DIR="$HOME/.swanlab-lingbot-vla"
-(umask 077; "$viz/bin/swanlab" login --relogin)
-"$viz/bin/swanlab" verify
-```
-
-然后在同一个 Shell 中设置：
-
-```bash
-export SWANLAB_MODE=cloud
-export SWANLAB_WORKSPACE='替换为你的 SwanLab 用户名'
+unset SWANLAB_WORKSPACE
+read -rsp 'SwanLab API Key: ' SWANLAB_API_KEY
+printf '\n'
+export SWANLAB_API_KEY SWANLAB_MODE=cloud
 ```
 
 如果不想上传云端，明确使用本地模式：

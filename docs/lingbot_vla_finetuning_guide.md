@@ -5,6 +5,7 @@
 > 当前仓库提供的真实机器人示例配置是全量微调流程（没有配置 LoRA）。本指南覆盖单个机器人配置、单个 LeRobot 数据集的常见流程。多数据集、仿真和模型结构变更请再参考 `configs/vla/Training_Config.md` 与 `lingbotvla/data/vla_data/README.md`。
 >
 > 如果要复现已经整理好的翻枕头任务，可参考 [flip_pillow_training.md](flip_pillow_training.md)，其中包含对应数据路径、标签、切分和实际参数。
+> 三路 RGB 抓取数据使用脚本 7 导出时，按[首帧红框六卡训练流程](pickup_one_box_training.md)选择数据集和训练 YAML。
 
 ## 1. 流程总览
 
@@ -367,7 +368,7 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$GPU_IDS" \
   2>&1 | tee "$RUN/train.log"
 ```
 
-把 `GPU_IDS`、global batch 和配置/路径换为实际值。`--train.global_batch_size` 会结合每卡 micro batch、world size 算梯度累积；训练启动日志中应检查输出的 global batch 与 gradient accumulation 是否符合预期。若不用 SwanLab，删掉 `--train.use_swanlab` 和 `--train.swanlab_python` 两项即可。
+把 `GPU_IDS`、global batch 和配置/路径换为实际值。直接使用 `torchrun` 时，YAML 或 CLI 中的 `gradient_accumulation_steps` 必须满足 `global_batch_size = micro_batch_size × data_parallel_size × gradient_accumulation_steps`。第 3、4 步脚本的 `--global-batch-size` 会计算累积步数并传给训练器。若不用 SwanLab，删掉 `--train.use_swanlab` 和 `--train.swanlab_python` 两项即可。
 
 仓库顶层 `train.sh` 也可启动同一训练脚本，它会按 `CUDA_VISIBLE_DEVICES` 推断进程数；但默认把日志写到仓库根目录的 `log.txt`。上面的直接 `torchrun` 示例便于将日志按 run 保存。
 
@@ -376,16 +377,17 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$GPU_IDS" \
 项目集成的 SwanLab 默认写本地日志，不自动上传云端。训练启动前安装/准备独立环境（避免影响训练环境）：
 
 ```bash
-python -m venv "$VIZ"
-"$VIZ/bin/python" -m pip install 'swanlab[dashboard]==0.7.20'
+[ -x "$VIZ/bin/python" ] || python -m venv "$VIZ"
+"$VIZ/bin/python" -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple 'swanlab[dashboard]==0.10.7'
 ```
 
-若要云端同步，先在服务器用该环境登录账号，再在**启动训练之前**设置：
+共用账号时，`sh/04_train_full.sh` 支持 `--swanlab-python "$VIZ/bin/python" --swanlab-mode cloud --prompt-key`。直接使用上节 `torchrun` 命令时，在同一终端先执行下面的设置。参见[云端预检说明](swanlab_cloud.md)。
 
 ```bash
-"$VIZ/bin/swanlab" login
-export SWANLAB_MODE=cloud
-export SWANLAB_WORKSPACE='你的 workspace 名'
+unset SWANLAB_WORKSPACE
+read -rsp 'SwanLab API Key: ' SWANLAB_API_KEY
+printf '\n'
+export SWANLAB_API_KEY SWANLAB_MODE=cloud
 ```
 
 若只保存在本地：

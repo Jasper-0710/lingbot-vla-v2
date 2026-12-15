@@ -1,0 +1,13 @@
+{
+  "input": "../../../data/PP_task_spilt/pickup",
+  "output": "../../../data/PP_task_pickup_one_box_training",
+  "phase": "pickup",
+  "instruction": "Pick up the object in the red box.",
+  "hint_layout": "native",
+  "box_frames": 1,
+  "release_point_mode": "persistent",
+  "val_ratio": 0.1,
+  "seed": 42,
+  "horizon": 50,
+  "training_root": null
+}
