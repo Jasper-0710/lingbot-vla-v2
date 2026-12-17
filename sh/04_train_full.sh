@@ -96,18 +96,22 @@ if [[ -n "$SWANLAB_PYTHON" ]]; then
     SWANLAB_PYTHON="$(command -v "$SWANLAB_PYTHON")" || vla_die "找不到 SwanLab Python：$SWANLAB_PYTHON"
   fi
   [[ -x "$SWANLAB_PYTHON" ]] || vla_die "SwanLab Python 不存在或不可执行：$SWANLAB_PYTHON"
-  CUDA_VISIBLE_DEVICES='' "$SWANLAB_PYTHON" -I - "$SWANLAB_MODE" <<'PY' || vla_die 'SwanLab 环境检查失败，请按 docs/swanlab_cloud.md 检查独立环境。'
-from importlib.metadata import version
+  # Keep import-time SDK output out of the version string.
+  CUDA_VISIBLE_DEVICES='' "$SWANLAB_PYTHON" -I -c 'import swanlab' \
+    || vla_die 'SwanLab 环境检查失败，请按 docs/swanlab_cloud.md 检查独立环境。'
+  SWANLAB_SDK_VERSION="$("$SWANLAB_PYTHON" -I -c 'from importlib.metadata import version; print(version("swanlab"))')" \
+    || vla_die "无法读取 SwanLab SDK 版本：$SWANLAB_PYTHON"
+  printf 'SwanLab SDK %s (%s), mode=%s\n' "$SWANLAB_SDK_VERSION" "$SWANLAB_PYTHON" "$SWANLAB_MODE"
+  if [[ "$SWANLAB_MODE" == cloud ]]; then
+    # packaging is a training dependency, not a requirement of the isolated SDK venv.
+    python - "$SWANLAB_SDK_VERSION" <<'PY'
 import sys
-import swanlab
+from packaging.version import Version
 
-sdk = version('swanlab')
-print(f'SwanLab SDK {sdk} ({sys.executable}), mode={sys.argv[1]}', flush=True)
-if sys.argv[1] == 'cloud':
-    from packaging.version import Version
-    if Version(sdk) < Version('0.9.0'):
-        raise SystemExit('云端项目要求 SDK >= 0.9.0。请在该独立解释器中安装已验证的 0.10.7。')
+if Version(sys.argv[1]) < Version('0.9.0'):
+    raise SystemExit('云端项目要求 SDK >= 0.9.0。请在该独立解释器中安装已验证的 0.10.7。')
 PY
+  fi
 fi
 if (( PROMPT_KEY )) && [[ -z "$SWANLAB_PYTHON" || "${SWANLAB_MODE:-}" != cloud ]]; then
   vla_usage_error '--prompt-key 需要启用 SwanLab 云端模式。'

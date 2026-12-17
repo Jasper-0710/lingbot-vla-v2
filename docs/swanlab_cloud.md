@@ -8,8 +8,10 @@
 viz=/data1/wp_ws/venvs/lingbot-swanlab
 [ -x "$viz/bin/python" ] || python -m venv "$viz"
 "$viz/bin/python" -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple 'swanlab[dashboard]==0.10.7'
-"$viz/bin/python" -I -c 'import sys; from importlib.metadata import version; print(sys.executable, version("swanlab"))'
+"$viz/bin/python" -I -c 'import sys, swanlab; from importlib.metadata import version; print(sys.executable, version("swanlab"))'
 ```
+
+`sh/04_train_full.sh` 用独立环境导入 SwanLab、读取 SDK 版本，再用训练环境中 `requirements.txt` 已列出的 `packaging` 比较版本。旧版脚本如果在打印 `SwanLab SDK 0.10.7` 后报 `No module named 'packaging'`，可更新启动脚本，或先在服务器执行 `"$viz/bin/python" -I -m pip install 'packaging==25.0'` 后重试。`--skip-swanlab-probe` 仍会检查版本。
 
 ## 云端预检和训练
 

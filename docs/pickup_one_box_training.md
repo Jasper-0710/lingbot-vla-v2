@@ -116,6 +116,23 @@ tail -f "$RUN/train.log"
 | `Step 1/…`，同一行有有限 `Loss`，随后出现 `Step 2/…` | 六卡作业已经执行优化步。日志中 `/` 后面是每个 epoch 的步数，本次停止条件看 `max_steps=4000`。 |
 | `Distributed checkpoint saved`、`Reached max_steps=4000` | 核对 `$RUN/checkpoints/global_step_2000/` 和 `global_step_4000/`。这份 YAML 开启 HF 导出，推理权重放在各步目录的 `hf_ckpt/`。 |
 
+### 只复制 `hf_ckpt/` 部署
+
+单机器人训练开启 `train.save_hf_weights: true` 后，每个保存点都会把推理资源和权重一起导出。等日志中对应步数的 `[async_hf] HF checkpoint finished` 出现后，再复制整个 `hf_ckpt/`。以 2000 步的放置任务为例，拷到推理机时可把文件夹命名为 `ckpt/hf_ckpt_2000_native/`。
+
+```text
+global_step_2000/hf_ckpt/
+├── config.json、model-*.safetensors、索引及分词器文件
+├── norm_stats/aloha_release_rgb3.json
+└── inference_assets/
+    ├── training_config.yaml
+    ├── robot_config.yaml
+    ├── norm_stats.json
+    └── export_manifest.json  # 有导出清单时附带
+```
+
+`training_config.yaml` 保存本次启动参数覆盖后的 `lingbotvla_cli.yaml`。机器人配置和归一化统计按本次训练的数据集读取，pickup 对应 `aloha_pickup_rgb3.json`。两处统计内容相同，均为普通文件，方便经 exFAT 移动硬盘复制。推理时按清单中的 `hint_layout` 选择 `native` 或 `reference_panel`，放置任务使用 `--mode place`。断点续训仍需完整的 `global_step_N/`。
+
 ## 2026-12-14 的失败原因
 
 | 日志线索 | 这次定位到的问题 | 下次如何判断 |

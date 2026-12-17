@@ -35,6 +35,7 @@ from lingbotvla.optim import build_flex_shard_dist_muon_optimizer
 from lingbotvla.utils import helper
 from lingbotvla.utils.async_hf_checkpoint import AsyncHFCheckpointSaver
 from lingbotvla.utils.arguments import EvalArguments, ModelArguments, parse_args, save_args
+from lingbotvla.utils.inference_assets import InferenceAssets
 from lingbotvla.utils.swanlab_logger import start_swanlab
 from lingbotvla.utils.vla_arguments import MyDataArguments, MyTrainingArguments
 from lingbotvla.utils.dist_utils import all_reduce
@@ -138,8 +139,15 @@ def main():
     if args.train.local_rank == 0:
         helper.enable_third_party_logging()
 
+    inference_assets = None
     if args.train.global_rank == 0:
         save_args(args, args.train.output_dir)
+        if args.train.save_hf_weights:
+            inference_assets = InferenceAssets.from_run(args.train.output_dir)
+            if inference_assets is not None:
+                logger.info_rank0(
+                    f"Each hf_ckpt will include inference_assets/ and norm_stats/{inference_assets.data_name}.json"
+                )
     swanlab_logger = start_swanlab(
         enabled=args.train.use_swanlab,
         global_rank=args.train.global_rank,
@@ -392,6 +400,8 @@ def main():
 
         model_assets = [model_config, processor]
         save_model_assets(args.train.model_assets_dir, model_assets)
+        if inference_assets is not None:
+            model_assets.append(inference_assets)
 
     start_epoch, start_step, global_step = 0, 0, 0
     current_epoch_for_eval, current_epoch_step_for_eval = 1, 0
@@ -997,15 +1007,8 @@ def main():
     # release memory
     del optimizer, lr_scheduler
     helper.empty_cache()
-    # Ensure the last checkpoint has an HF conversion scheduled, then wait for async work.
-    if save_checkpoint_path is not None:
-        save_hf_checkpoint_best_effort(
-            save_checkpoint_path,
-            state,
-            global_step,
-            current_epoch_for_eval,
-            current_epoch_step_for_eval,
-        )
+    # Every DCP save above already submitted its HF export. Do not replace the
+    # last published directory again while it may be getting copied for inference.
     hf_saver.wait_all_across_ranks()
 
     if swanlab_logger is not None:

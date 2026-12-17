@@ -59,7 +59,8 @@ class TrainingLauncherTests(unittest.TestCase):
     def sdk(self, version):
         # A real symlinked venv catches accidental .resolve()/readlink -f and -I issues.
         viz = self.root / 'swan venv'
-        venv.EnvBuilder(symlinks=True, system_site_packages=True).create(viz)
+        # The standalone SDK must not inherit packaging from the training environment.
+        venv.EnvBuilder(symlinks=True).create(viz)
         python = viz / 'bin/python'
         lib = Path(subprocess.check_output([python, '-I', '-c', "import sysconfig;print(sysconfig.get_path('purelib'))"], text=True).strip())
         dist = lib / f'swanlab-{version}.dist-info'
