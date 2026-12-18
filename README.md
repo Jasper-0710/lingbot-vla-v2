@@ -8,6 +8,8 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-green"></a>
 </p>
 
+**[中文训练 README](sh/README.md)** · 换任务与数据集、导出训练集、抽查三路视频、多卡短跑、正式训练和推理权重打包。
+
 ## Overview
 
 **LingBot-VLA 2.0** is a practical Vision-Language-Action foundation model designed to move from large-scale pre-training toward reliable real-world robot applications.
@@ -180,7 +182,7 @@ The parameter settings in [robotwin_dist_muon.yaml](configs/vla/robotwin/robotwi
 
 For real-world scenarios, see the native-depth training configuration [real_robot.yaml](configs/vla/real_robot/real_robot.yaml). For a reusable end-to-end custom-data fine-tuning workflow, see the [LingBot-VLA v2 Fine-Tuning Guide](docs/lingbot_vla_finetuning_guide.md). For detailed explanations of batch size, gradient accumulation, checkpointing, depth/video distillation, MoE, and optimizer settings, see [Training_Config.md](configs/vla/Training_Config.md).
 
-三路 RGB 抓取和放置任务如何选择新数据集、填写任务指令、抽查训练帧和启动六卡训练，见[服务器训练流程与 SwanLab 故障复盘](docs/pickup_one_box_training.md)。
+换任务时，先按[通用训练流程](sh/README.md)选择数据处理方式和启动参数。首帧红框的实际训练记录见[六卡训练与 SwanLab 故障复盘](docs/pickup_one_box_training.md)。
 
 ## Evaluation and Deployment
 
